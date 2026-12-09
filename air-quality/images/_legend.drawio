@@ -1,0 +1,37 @@
+<mxfile>
+  <diagram name="_legend" id="_legend">
+    <mxGraphModel grid="0" page="0">
+      <root>
+        <mxCell id="0"/>
+        <mxCell id="1" parent="0"/>
+        <mxCell id="title" value="Shapes and colours used in every air quality diagram" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;fontFamily=Comic Sans MS;fontSize=16;fontStyle=1;" vertex="1" parent="1"><mxGeometry x="0" y="0" width="700" height="30" as="geometry"/></mxCell>
+        <mxCell id="s0" value="" style="rounded=1;whiteSpace=wrap;html=1;sketch=1;curveFitting=1;jiggle=2;fontFamily=Comic Sans MS;fontSize=14;fillColor=#dae8fc;strokeColor=#6c8ebf;strokeWidth=2;" vertex="1" parent="1"><mxGeometry x="0" y="50" width="120" height="44" as="geometry"/></mxCell>
+        <mxCell id="t0" value="Airflow pipeline and the code it runs" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;fontFamily=Comic Sans MS;fontSize=14;" vertex="1" parent="1"><mxGeometry x="140" y="50" width="520" height="44" as="geometry"/></mxCell>
+        <mxCell id="s1" value="" style="rounded=1;whiteSpace=wrap;html=1;sketch=1;curveFitting=1;jiggle=2;fontFamily=Comic Sans MS;fontSize=14;fillColor=#ffe6cc;strokeColor=#d79b00;strokeWidth=2;" vertex="1" parent="1"><mxGeometry x="0" y="110" width="120" height="44" as="geometry"/></mxCell>
+        <mxCell id="t1" value="Airflow asset: an event that starts a pipeline" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;fontFamily=Comic Sans MS;fontSize=14;" vertex="1" parent="1"><mxGeometry x="140" y="110" width="520" height="44" as="geometry"/></mxCell>
+        <mxCell id="s2" value="" style="rounded=1;whiteSpace=wrap;html=1;sketch=1;curveFitting=1;jiggle=2;fontFamily=Comic Sans MS;fontSize=14;fillColor=#ffffff;strokeColor=#6c8ebf;strokeWidth=2;" vertex="1" parent="1"><mxGeometry x="0" y="170" width="120" height="44" as="geometry"/></mxCell>
+        <mxCell id="t2" value="Storage: Iceberg tables" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;fontFamily=Comic Sans MS;fontSize=14;" vertex="1" parent="1"><mxGeometry x="140" y="170" width="520" height="44" as="geometry"/></mxCell>
+        <mxCell id="s3" value="" style="rounded=1;whiteSpace=wrap;html=1;sketch=1;curveFitting=1;jiggle=2;fontFamily=Comic Sans MS;fontSize=14;fillColor=#d5e8d4;strokeColor=#82b366;strokeWidth=3;" vertex="1" parent="1"><mxGeometry x="0" y="230" width="120" height="44" as="geometry"/></mxCell>
+        <mxCell id="t3" value="Registry: Feast, MLflow" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;fontFamily=Comic Sans MS;fontSize=14;" vertex="1" parent="1"><mxGeometry x="140" y="230" width="520" height="44" as="geometry"/></mxCell>
+        <mxCell id="s4" value="" style="rounded=1;whiteSpace=wrap;html=1;sketch=1;curveFitting=1;jiggle=2;fontFamily=Comic Sans MS;fontSize=14;fillColor=#e1d5e7;strokeColor=#9673a6;strokeWidth=2;" vertex="1" parent="1"><mxGeometry x="0" y="290" width="120" height="44" as="geometry"/></mxCell>
+        <mxCell id="t4" value="The assistant app and its agent" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;fontFamily=Comic Sans MS;fontSize=14;" vertex="1" parent="1"><mxGeometry x="140" y="290" width="520" height="44" as="geometry"/></mxCell>
+        <mxCell id="s5" value="" style="rounded=1;whiteSpace=wrap;html=1;sketch=1;curveFitting=1;jiggle=2;fontFamily=Comic Sans MS;fontSize=14;fillColor=#f5f5f5;strokeColor=#666666;strokeWidth=2;" vertex="1" parent="1"><mxGeometry x="0" y="350" width="120" height="44" as="geometry"/></mxCell>
+        <mxCell id="t5" value="External to the project: Ollama on the host" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;fontFamily=Comic Sans MS;fontSize=14;" vertex="1" parent="1"><mxGeometry x="140" y="350" width="520" height="44" as="geometry"/></mxCell>
+        <mxCell id="s6" value="" style="rounded=1;whiteSpace=wrap;html=1;sketch=1;curveFitting=1;jiggle=2;fontFamily=Comic Sans MS;fontSize=14;fillColor=#fff2cc;strokeColor=#d6b656;strokeWidth=2;" vertex="1" parent="1"><mxGeometry x="0" y="410" width="120" height="44" as="geometry"/></mxCell>
+        <mxCell id="t6" value="Telemetry: Prometheus, Tempo, Grafana" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;fontFamily=Comic Sans MS;fontSize=14;" vertex="1" parent="1"><mxGeometry x="140" y="410" width="520" height="44" as="geometry"/></mxCell>
+        <mxCell id="s7" value="" style="rounded=1;whiteSpace=wrap;html=1;sketch=1;curveFitting=1;jiggle=2;fontFamily=Comic Sans MS;fontSize=14;fillColor=#f8cecc;strokeColor=#b85450;strokeWidth=2;" vertex="1" parent="1"><mxGeometry x="0" y="470" width="120" height="44" as="geometry"/></mxCell>
+        <mxCell id="t7" value="A check that refuses a worse version" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;fontFamily=Comic Sans MS;fontSize=14;" vertex="1" parent="1"><mxGeometry x="140" y="470" width="520" height="44" as="geometry"/></mxCell>
+        <mxCell id="g" value="" style="rounded=1;whiteSpace=wrap;html=1;sketch=1;curveFitting=1;jiggle=2;fontFamily=Comic Sans MS;fontSize=14;fillColor=none;strokeColor=#666666;strokeWidth=2;dashed=1;verticalAlign=top;align=center;spacingTop=6;" vertex="1" parent="1"><mxGeometry x="0" y="530" width="120" height="44" as="geometry"/></mxCell>
+        <mxCell id="tg" value="Group: an area, with a title" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;fontFamily=Comic Sans MS;fontSize=14;" vertex="1" parent="1"><mxGeometry x="140" y="530" width="520" height="44" as="geometry"/></mxCell>
+        <mxCell id="a0" value="" style="text;html=1;" vertex="1" parent="1"><mxGeometry x="0" y="590" width="10" height="44" as="geometry"/></mxCell>
+        <mxCell id="b0" value="" style="text;html=1;" vertex="1" parent="1"><mxGeometry x="110" y="590" width="10" height="44" as="geometry"/></mxCell>
+        <mxCell id="e0" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=0;sketch=1;html=1;strokeWidth=3;endArrow=block;strokeColor=#6c8ebf;fontFamily=Comic Sans MS;fontSize=13;labelBackgroundColor=#ffffff;" edge="1" parent="1" source="a0" target="b0"><mxGeometry relative="1" as="geometry"></mxGeometry></mxCell>
+        <mxCell id="te0" value="Moves data, models or events, in the colour of its source" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;fontFamily=Comic Sans MS;fontSize=14;" vertex="1" parent="1"><mxGeometry x="140" y="590" width="520" height="44" as="geometry"/></mxCell>
+        <mxCell id="a1" value="" style="text;html=1;" vertex="1" parent="1"><mxGeometry x="0" y="650" width="10" height="44" as="geometry"/></mxCell>
+        <mxCell id="b1" value="" style="text;html=1;" vertex="1" parent="1"><mxGeometry x="110" y="650" width="10" height="44" as="geometry"/></mxCell>
+        <mxCell id="e1" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=0;sketch=1;html=1;strokeWidth=2;endArrow=block;strokeColor=#666666;fontFamily=Comic Sans MS;fontSize=13;labelBackgroundColor=#ffffff;" edge="1" parent="1" source="a1" target="b1"><mxGeometry relative="1" as="geometry"></mxGeometry></mxCell>
+        <mxCell id="te1" value="Calls or reads" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;fontFamily=Comic Sans MS;fontSize=14;" vertex="1" parent="1"><mxGeometry x="140" y="650" width="520" height="44" as="geometry"/></mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

@@ -1,33 +1,40 @@
-"""The ordering the project rests on: v2 beats v1, which beats the baseline."""
+"""The ordering the project claims: the model with the weekend flag beats the weather-only model, which beats yesterday's value."""
 
-from sklearn.metrics import mean_absolute_error, mean_squared_error
-from xgboost import XGBRegressor
-
-from airq.stores.feature_store import FEATURE_SETS
-from tests.conftest import daily_frame
+from airq.training import dataset, train
 
 
-def test_v2_beats_v1_beats_predicting_yesterday():
-    """Verify that v2 beats v1, and v1 beats predicting yesterday's value, on generated data."""
-    frame = daily_frame(n_days=720)
-    frame = frame.sort_values("day", ignore_index=True)
-    v1_columns, v2_columns = FEATURE_SETS["v1"][1], FEATURE_SETS["v2"][1]
-    target, yesterday = frame["pm2_5"], frame["pm2_5_lag1"]
+def test_split_keeps_days_in_order(world_frame):
+    _, train_set, test_set, _, _ = train.fit_and_score(
+        world_frame, dataset.FEATURE_SETS["v1"][1]
+    )
+    assert train_set["day"].max() < test_set["day"].min()
+    assert len(test_set) == round(len(world_frame) * train.TEST_SHARE)
 
-    for cut in (len(frame) - 30, int(len(frame) * 0.8)):
-        train, test = frame.iloc[:cut], frame.iloc[cut:]
-        v1 = (
-            XGBRegressor()
-            .fit(train[v1_columns], train["pm2_5"])
-            .predict(test[v1_columns])
+
+def test_v2_beats_v1_beats_baseline_on_the_last_30_days(world_frame):
+    last_30 = world_frame["day"].sort_values().iloc[-30]
+    errors = {}
+    for version in ("v1", "v2"):
+        _, _, test_set, predicted, _ = train.fit_and_score(
+            world_frame, dataset.FEATURE_SETS[version][1]
         )
-        v2 = (
-            XGBRegressor()
-            .fit(train[v2_columns], train["pm2_5"])
-            .predict(test[v2_columns])
-        )
-        for metric in (mean_absolute_error, mean_squared_error):
-            e1 = metric(target[cut:], v1)
-            e2 = metric(target[cut:], v2)
-            baseline = metric(target[cut:], yesterday[cut:])
-            assert e2 < e1 < baseline, (metric.__name__, cut, e2, e1, baseline)
+        test_set = test_set.assign(predicted=predicted)
+        recent = test_set[test_set["day"] >= last_30]
+        errors[version] = recent
+    recent_v1, recent_v2 = errors["v1"], errors["v2"]
+    for metric in (lambda e: e.abs().mean(), lambda e: (e**2).mean()):
+        baseline = metric(recent_v1["pm2_5"] - recent_v1["pm2_5_lag1"])
+        v1 = metric(recent_v1["pm2_5"] - recent_v1["predicted"])
+        v2 = metric(recent_v2["pm2_5"] - recent_v2["predicted"])
+        assert v2 < v1 < baseline
+
+
+def test_scores_over_the_whole_test_set_have_the_same_order(world_frame):
+    results = {
+        version: train.fit_and_score(world_frame, dataset.FEATURE_SETS[version][1])[4]
+        for version in ("v1", "v2")
+    }
+    assert results["v2"]["mae"] < results["v1"]["mae"] < results["v1"]["baseline_mae"]
+    assert (
+        results["v2"]["rmse"] < results["v1"]["rmse"] < results["v1"]["baseline_rmse"]
+    )

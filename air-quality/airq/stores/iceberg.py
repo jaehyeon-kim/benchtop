@@ -1,126 +1,172 @@
-"""Connects to the Iceberg catalog and derives the table schemas from the pydantic models."""
+"""The four Iceberg tables of the `airq` namespace: their schemas, keys, properties and reads."""
 
-import logging
-import warnings
-from datetime import date
+from dataclasses import dataclass
+from datetime import datetime
 
+import pandas as pd
 import pyarrow as pa
-from pydantic import AwareDatetime, BaseModel
 from pyiceberg.catalog import Catalog, load_catalog
+from pyiceberg.expressions import BooleanExpression
+from pyiceberg.table import Table
 
-from airq.core.config import CATALOG, NAMESPACE, PREDICTIONS, TABLES
-from airq.stores import s3 as s3_store
+from airq.core import config
 
-logger = logging.getLogger(__name__)
+SEED_PROPERTY = "airq.seed"
+FIRST_HOUR_PROPERTY = "airq.first_hour"
+TS = pa.timestamp("us")
 
-_WAREHOUSE_BUCKET = "warehouse"
 
-# An overwrite of a day or an as-of date that has no rows yet is expected.
-warnings.filterwarnings(
-    "ignore", "Delete operation did not match any records", UserWarning
-)
+@dataclass(frozen=True)
+class TableSpec:
+    """One table: its name in the namespace, its columns and the columns that identify a row."""
 
-_TS = pa.timestamp("us", tz="UTC")
-_ARROW = {
-    str: pa.string(),
-    float: pa.float64(),
-    int: pa.int32(),
-    bool: pa.bool_(),
-    date: pa.date32(),
-    AwareDatetime: _TS,
+    name: str
+    schema: pa.Schema
+    keys: tuple[str, ...]
+
+    @property
+    def identifier(self) -> str:
+        """Returns the `namespace.table` name."""
+        return f"{config.NAMESPACE}.{self.name}"
+
+
+def _schema(*fields: tuple[str, pa.DataType]) -> pa.Schema:
+    return pa.schema([pa.field(name, kind) for name, kind in fields])
+
+
+TABLES: dict[str, TableSpec] = {
+    spec.name: spec
+    for spec in (
+        TableSpec(
+            "observations",
+            _schema(
+                ("station_id", pa.string()),
+                ("ts", TS),
+                ("temperature_2m", pa.float64()),
+                ("wind_speed_10m", pa.float64()),
+                ("precipitation", pa.float64()),
+                ("pm2_5", pa.float64()),
+            ),
+            ("station_id", "ts"),
+        ),
+        TableSpec(
+            "weather_forecasts",
+            _schema(
+                ("station_id", pa.string()),
+                ("ts", TS),
+                ("lead_days", pa.int64()),
+                ("temperature_2m", pa.float64()),
+                ("wind_speed_10m", pa.float64()),
+                ("precipitation", pa.float64()),
+            ),
+            ("station_id", "ts", "lead_days"),
+        ),
+        TableSpec(
+            "daily_weather",
+            _schema(
+                ("station_id", pa.string()),
+                ("lead_days", pa.int64()),
+                ("day", TS),
+                ("temperature_2m_mean", pa.float64()),
+                ("wind_speed_10m_mean", pa.float64()),
+                ("wet_hours", pa.int64()),
+            ),
+            ("station_id", "lead_days", "day"),
+        ),
+        TableSpec(
+            "daily_air_quality",
+            _schema(
+                ("station_id", pa.string()),
+                ("day", TS),
+                ("pm2_5", pa.float64()),
+                ("is_weekend", pa.int64()),
+                ("pm2_5_lag1", pa.float64()),
+            ),
+            ("station_id", "day"),
+        ),
+        TableSpec(
+            "predictions",
+            _schema(
+                ("station_id", pa.string()),
+                ("as_of", TS),
+                ("day", TS),
+                ("lead_days", pa.int64()),
+                ("model_version", pa.int64()),
+                ("pm2_5_predicted", pa.float64()),
+            ),
+            ("station_id", "as_of", "day", "model_version"),
+        ),
+    )
 }
+# The simulation writes these four. The inference pipeline writes `predictions`.
+FEATURE_TABLES = tuple(name for name in TABLES if name != "predictions")
 
 
-def arrow_schema(model: type[BaseModel]) -> pa.Schema:
+def get_catalog() -> Catalog:
+    """Returns odctl's REST catalog, with its address and credentials read from the environment."""
+    return load_catalog(config.CATALOG_NAME)
+
+
+def load(name: str, catalog: Catalog | None = None) -> Table:
+    """Loads one of the four tables."""
+    return (catalog or get_catalog()).load_table(TABLES[name].identifier)
+
+
+def reset(seed: int, first_hour: datetime, catalog: Catalog | None = None) -> None:
+    """Drops and creates the four tables, storing the seed and the first hour on each.
+
+    The predictions of the old data are dropped too, because they describe days that no longer exist.
     """
-    Derives the Arrow schema of a table from its pydantic model.
+    catalog = catalog or get_catalog()
+    catalog.create_namespace_if_not_exists(config.NAMESPACE)
+    properties = {SEED_PROPERTY: str(seed), FIRST_HOUR_PROPERTY: first_hour.isoformat()}
+    if catalog.table_exists(TABLES["predictions"].identifier):
+        catalog.drop_table(TABLES["predictions"].identifier)
+    for name in FEATURE_TABLES:
+        spec = TABLES[name]
+        if catalog.table_exists(spec.identifier):
+            catalog.drop_table(spec.identifier)
+        catalog.create_table(spec.identifier, schema=spec.schema, properties=properties)
 
-    PyIceberg creates the Iceberg schema from the same Arrow schema. Every field is
-    required.
 
-    Args:
-        model (type[BaseModel]): The pydantic model of the table's rows.
+def ensure(name: str, catalog: Catalog | None = None) -> Table:
+    """Returns a table, creating it first when it does not exist yet."""
+    catalog = catalog or get_catalog()
+    spec = TABLES[name]
+    catalog.create_namespace_if_not_exists(config.NAMESPACE)
+    return catalog.create_table_if_not_exists(spec.identifier, schema=spec.schema)
 
-    Returns:
-        pa.Schema: One non-nullable field per model field.
+
+def stored_settings(catalog: Catalog | None = None) -> tuple[int, datetime]:
+    """Reads back the seed and the first hour that the last reset stored.
+
+    Raises:
+        LookupError: When the tables do not exist or carry no settings, so `--reset` is needed.
     """
-    return pa.schema(
-        pa.field(name, _ARROW[info.annotation], nullable=False)
-        for name, info in model.model_fields.items()
+    catalog = catalog or get_catalog()
+    if not catalog.table_exists(TABLES["observations"].identifier):
+        raise LookupError("The tables do not exist: run the load once with --reset")
+    properties = load("observations", catalog).properties
+    return int(properties[SEED_PROPERTY]), datetime.fromisoformat(
+        properties[FIRST_HOUR_PROPERTY]
     )
 
 
-def catalog() -> Catalog:
-    """
-    Returns the Iceberg REST catalog.
-
-    The PYICEBERG_CATALOG__ODCTL__* variables configure it. `airq.core.config` sets them on
-    the host.
-
-    Returns:
-        Catalog: The PyIceberg catalog that `CATALOG` names.
-    """
-    return load_catalog(CATALOG)
-
-
-def recreate_tables(cat, properties: dict[str, str]) -> None:
-    """
-    Drops and recreates the four tables of the feature pipeline.
-
-    It also drops the predictions table, because its predictions were made from the data
-    being replaced. It first creates the `airq` namespace if it does not exist.
-
-    Args:
-        cat (Catalog): The Iceberg catalog.
-        properties (dict[str, str]): The table properties set on each new table.
-    """
-    cat.create_namespace_if_not_exists(NAMESPACE)
-    if cat.table_exists(PREDICTIONS):
-        cat.drop_table(PREDICTIONS)
-    for model, identifier in TABLES.items():
-        if cat.table_exists(identifier):
-            cat.drop_table(identifier)
-        cat.create_table(identifier, schema=arrow_schema(model), properties=properties)
-
-
-def to_arrow(model: type[BaseModel], rows: list[BaseModel]) -> pa.Table:
-    """
-    Converts rows to an Arrow table with the schema of their model.
-
-    Args:
-        model (type[BaseModel]): The pydantic model of the rows.
-        rows (list[BaseModel]): The rows to convert.
-
-    Returns:
-        pa.Table: The rows, with the schema from `arrow_schema`.
-    """
-    return pa.Table.from_pylist(
-        [r.model_dump() for r in rows], schema=arrow_schema(model)
+def read(
+    name: str,
+    row_filter: str | BooleanExpression = "True",
+    columns: tuple[str, ...] = ("*",),
+    snapshot_id: int | None = None,
+) -> pd.DataFrame:
+    """Reads rows of a table that match a PyIceberg filter, as a DataFrame."""
+    table = load(name)
+    scan = table.scan(
+        row_filter=row_filter, selected_fields=columns, snapshot_id=snapshot_id
     )
+    return scan.to_pandas()
 
 
-def drop_namespace(s3) -> None:
-    """
-    Drops every table in the namespace and the namespace, then deletes their files.
-
-    Dropping a table removes it from the catalog. The files are deleted separately, so
-    none are left in SeaweedFS whatever the catalog does with them.
-
-    Args:
-        s3 (boto3.resources.base.ServiceResource): The S3 resource.
-    """
-    cat = catalog()
-    tables = cat.list_tables(NAMESPACE) if cat.namespace_exists(NAMESPACE) else []
-    for identifier in tables:
-        cat.drop_table(identifier)
-    if cat.namespace_exists(NAMESPACE):
-        cat.drop_namespace(NAMESPACE)
-    prefix = f"{NAMESPACE}/"
-    removed = s3_store.delete_prefix(s3, _WAREHOUSE_BUCKET, prefix)
-    logger.info(
-        "Iceberg: dropped %d tables and %d files from s3://%s/%s",
-        len(tables),
-        removed,
-        _WAREHOUSE_BUCKET,
-        prefix,
-    )
+def snapshot_id(name: str) -> int | None:
+    """Returns the id of the table's current snapshot, or None when the table holds no data."""
+    current = load(name).current_snapshot()
+    return current.snapshot_id if current else None

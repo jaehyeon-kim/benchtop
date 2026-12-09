@@ -1,158 +1,139 @@
-"""Loads simulated days into the four Iceberg tables, for a backfill or a daily run.
+"""The feature pipeline's command: a backfill or a daily run of the station simulation.
 
-A run covers `n_days` ending with `until`. With `reset`, or when the tables do not exist
-yet, it recreates the tables and stores the window's first hour and `seed` on them.
-Otherwise it reads the stored first hour and seed. It then runs the desflow blueprint
-`model.yaml` from the stored first hour, which writes only the days asked for and upserts
-on each table's keys, so running a day again replaces it.
-
-Run: python -m airq.feature.load --n-days 730 --reset   (backfill)
-     python -m airq.feature.load --until today          (one day; default: yesterday)
+python -m airq.feature.load --reset --n-days 730 --seed 42   # create the tables, backfill
+python -m airq.feature.load                                  # add the days up to the end date
+python -m airq.feature.load --until yesterday                # follow the clock instead
 """
 
 import argparse
 import logging
-from datetime import UTC, date, datetime, time, timedelta
-from pathlib import Path
+from collections import Counter
+from datetime import date, timedelta
 
-from desflow import SimulationContext
+from airq.core import config
+from airq.core.days import last_day, midnight, parse_until
+from airq.feature import simulation
+from airq.stores import iceberg
 
-from airq.core import days
-from airq.core.config import DEFAULT_SEED, ORIGIN_PROPERTY, SEED_PROPERTY, TABLES
-from airq.core.models import Observation
-from airq.stores.iceberg import catalog, recreate_tables
+logger = logging.getLogger(__name__)
 
-logger = logging.getLogger(
-    "airq.feature.load"
-)  # __name__ is "__main__" under python -m
-
-BLUEPRINT = Path(__file__).with_name("model.yaml")
-# desflow's sinks log a write that fails and go on, so the load listens for these errors
+# desflow's Iceberg sink logs a batch it cannot write and goes on, so the load listens for these errors
 SINK_LOGGER = "desflow.connectors.egress"
-_FORECAST_HOURS = 7 * 24  # a forecast is written at the hour it is for
-
-
-def variables(
-    origin: datetime, start: datetime, n_days: int, seed: int
-) -> dict[str, str]:
-    """
-    Returns the values of the variables the blueprint reads, for one run.
-
-    A run always simulates from the stored first hour with the stored seed, so a day
-    gets the same values in the backfill and in a daily run. The hours before `start`
-    are the warm-up, which desflow simulates but does not write.
-
-    Args:
-        origin (datetime): The stored first hour, in UTC.
-        start (datetime): The first hour to load, in UTC.
-        n_days (int): How many days to load.
-        seed (int): The seed for the generated values.
-
-    Returns:
-        dict[str, str]: START, SEED, HOURS, RUN_HOURS and WARMUP_HOURS, by name.
-    """
-    warmup = int((start - origin).total_seconds()) // 3600
-    hours = warmup + n_days * 24
-    return {
-        "START": origin.isoformat(),
-        "SEED": str(seed),
-        "HOURS": str(hours),
-        "RUN_HOURS": str(hours + _FORECAST_HOURS),
-        "WARMUP_HOURS": str(warmup),
-    }
+# The messages that mean rows were lost. A catalog that answers late is also logged as an error,
+# but the sink builds it again at the next write and loses nothing, so it is not counted.
+LOST_ROWS = ("Iceberg Writer: batch not written", "Iceberg Writer: could not write")
 
 
 class _SinkErrors(logging.Handler):
-    """Keeps the errors that desflow's sinks log during a run."""
+    """Keeps the errors that desflow's sinks log when they lose rows during a run."""
 
     def __init__(self) -> None:
         super().__init__(logging.ERROR)
         self.messages: list[str] = []
 
     def emit(self, record: logging.LogRecord) -> None:
-        self.messages.append(record.getMessage())
+        message = record.getMessage()
+        if message.startswith(LOST_ROWS):
+            self.messages.append(message)
 
 
 def load(
     n_days: int = 1,
     until: date | None = None,
-    seed: int | None = None,
+    seed: int = config.DEFAULT_SEED,
     reset: bool = False,
-) -> None:
-    """
-    Loads `n_days` of simulated data, ending with `until`, into the four tables.
+) -> dict[str, int]:
+    """Simulates `n_days` days ending on `until` and writes them to the Iceberg tables.
+
+    With `reset` the tables are created again, with the seed and the first hour stored as table
+    properties. Otherwise the stored seed and first hour are read back, so the run generates the
+    values the earlier runs wrote, and each table is upserted on its keys.
 
     Args:
-        n_days (int): How many days to load.
-        until (date, optional): The last day to load. Defaults to yesterday, UTC.
-        seed (int, optional): The seed for the generated values. Defaults to the stored
-            seed, or to the default seed when the tables are recreated.
-        reset (bool): Whether to recreate the tables first.
+        n_days: How many days to simulate.
+        until: The last day, `config.END_DATE` by default.
+        seed: The seed of the world. Ignored unless `reset` is set.
+        reset: Whether to create the tables again.
+
+    Returns:
+        The number of rows published to each table.
 
     Raises:
-        SystemExit: If the window starts before the stored first hour, or a sink logs
-            an error, such as a table commit that failed.
+        ValueError: When a day is before the first day of the stored history, or `n_days` is below 1.
+        LookupError: When the tables do not exist and `reset` is not set.
+        RuntimeError: When a sink logs that it lost rows, such as a table commit that failed.
     """
-    until = until or days.resolve("yesterday")
-    start = datetime.combine(until, time(), UTC) - timedelta(days=n_days - 1)
-    cat = catalog()
-    reset = reset or not cat.table_exists(TABLES[Observation])
+    if n_days < 1:
+        raise ValueError("n_days must be at least 1")
+    last = until or last_day()
+    run_days = [last - timedelta(days=offset) for offset in range(n_days - 1, -1, -1)]
+    catalog = iceberg.get_catalog()
     if reset:
-        seed = DEFAULT_SEED if seed is None else seed
-        origin = start
-        recreate_tables(
-            cat, {ORIGIN_PROPERTY: origin.isoformat(), SEED_PROPERTY: str(seed)}
+        iceberg.reset(seed, midnight(run_days[0]), catalog)
+    seed, first_hour = iceberg.stored_settings(catalog)
+    first_day = first_hour.date()
+    if run_days[0] < first_day:
+        raise ValueError(
+            f"{run_days[0]} is before the first day of the history, {first_day}"
         )
-    else:
-        properties = cat.load_table(TABLES[Observation]).properties
-        origin = datetime.fromisoformat(properties[ORIGIN_PROPERTY])
-        if start < origin:
-            raise SystemExit(
-                f"{start.date()} is before the first day, {origin.date()}."
-            )
-        seed = int(properties[SEED_PROPERTY]) if seed is None else seed
-
-    app = SimulationContext.from_yaml(
-        BLUEPRINT, variables=variables(origin, start, n_days, seed)
+    written: Counter[str] = Counter()
+    app = simulation.build(
+        seed,
+        first_day,
+        run_days,
+        simulation.sink(),
+        lambda table, rows: written.update({table: rows}),
     )
     errors = _SinkErrors()
     sink_logger = logging.getLogger(SINK_LOGGER)
     sink_logger.addHandler(errors)
     try:
-        app.run()
+        app.run(until=simulation.run_seconds(n_days))
     finally:
         sink_logger.removeHandler(errors)
     if errors.messages:
-        raise SystemExit(
+        raise RuntimeError(
             f"The load is incomplete: {len(errors.messages)} sink errors, the first: "
             f"{errors.messages[0]}"
         )
-    for identifier in TABLES.values():
-        logger.info(
-            "%s: %d rows", identifier, cat.load_table(identifier).scan().count()
-        )
+    return dict(written)
 
 
-if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+def main() -> None:
+    """Parses the command line and runs the load."""
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument(
-        "--n-days", type=int, default=1, help="days to load (default: 1)"
+        "--n-days", type=int, default=1, help="how many days to simulate (default 1)"
     )
     parser.add_argument(
         "--until",
-        type=days.argument,
-        default="yesterday",
-        help=f"last day to load: {days.FORMS} (default: yesterday, UTC)",
+        default="",
+        help="the last day: YYYY-MM-DD or `yesterday` (default the end date)",
+    )
+    parser.add_argument(
+        "--lag",
+        type=int,
+        default=0,
+        help="end this many days before the last day, to leave days for a later run (default 0)",
     )
     parser.add_argument(
         "--seed",
         type=int,
-        default=None,
-        help="seed for the generated values (default: the stored one, or 42 on reset)",
+        default=config.DEFAULT_SEED,
+        help="the seed, used with --reset only",
     )
     parser.add_argument(
-        "--reset", action="store_true", help="recreate the tables before loading"
+        "--reset",
+        action="store_true",
+        help="create the tables again and store the seed and first hour",
     )
     args = parser.parse_args()
-    load(args.n_days, args.until, args.seed, args.reset)
+    logging.basicConfig(level=logging.WARNING)
+    until = parse_until(args.until) - timedelta(days=args.lag)
+    print(load(args.n_days, until, args.seed, args.reset))
+
+
+if __name__ == "__main__":
+    main()

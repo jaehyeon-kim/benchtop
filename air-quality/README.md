@@ -1,600 +1,605 @@
-# Air Quality Forecasting with a Feature Store
+# Air Quality Forecasting
 
-An ML system that forecasts daily PM2.5, a measure of fine-particle air pollution, for the next seven days from weather forecasts. Everything runs on your own machine, and no step calls an external service.
+Will the air be clean enough tomorrow for a run outside? A station in Sydney measures PM2.5, the mass of the smallest airborne particles in a cubic metre of air, and this project forecasts its daily level for the next seven days. You build the whole system on your own machine: pipelines that load the data, train two model versions and score them, and an assistant you can ask about the forecast, which is tested before every change reaches its users. The data is simulated, so your numbers match the ones below.
 
-The design follows the air quality project in Jim Dowling's [*Building Machine Learning Systems with a Feature Store*](https://www.oreilly.com/library/view/building-machine-learning/9781098165222/).
-
-More detail is in two documents:
-
-- [Concepts](docs/concepts.md): the ideas the system is built on, and where the code uses them.
-- [Data](docs/data.md): every table's columns.
+Built with [odctl](https://github.com/jaehyeon-kim/odctl) and [desflow](https://github.com/jaehyeon-kim/desflow), two tools by the author of this project. The batch forecasting design follows the air quality example in Jim Dowling's *Building Machine Learning Systems with a Feature Store* (O’Reilly, 2026).
 
 ## Architecture
 
-![Feature, training and inference pipelines around the feature store and the model registry](images/architecture.png)
+![Three pipelines run from the terminal around the feature store, which holds Iceberg tables and Feast, and the model registry in MLflow; the assistant app uses Ollama on the host and an MLflow loop of prompts, traces and evaluation; Airflow runs the same pipelines later](images/architecture.png)
 
-Three pipelines do the work, and they never call each other:
+Three pipelines do the ML work: the feature pipeline loads the data, the training pipeline trains a model, and the inference pipeline forecasts. Each is a command you run from the terminal, and they share only the feature store and the model registry, never calling each other. The assistant is a separate app that reads the forecasts, runs its language model in Ollama on your machine, and keeps its prompts, traces and evaluations in MLflow. At the end, Airflow, a scheduler for data pipelines, runs the same pipelines on a schedule, as the bottom of the diagram shows, and evaluates the assistant after every model change. [The legend](images/_legend.png) explains the colours.
 
-- **Feature pipeline:** turns simulated weather forecasts and PM2.5 readings into daily features.
-- **Training pipeline:** trains a model on those features.
-- **Inference pipeline:** predicts the next seven days with the trained model.
+What you will do:
 
-They share only two stores. The **feature store** holds the features, so training and prediction read the same values. The **model registry** holds every trained model and marks the one in use. [Concepts](docs/concepts.md#feature-training-and-inference-pipelines) explains why the pipelines are split this way.
+1. [Load two years of data](#load-two-years-of-data) and [register the weather features](#register-the-weather-features).
+2. [Train version 1](#train-version-1), [score its forecasts](#forecast-and-score), and [load a new day](#load-a-day-and-forecast-again).
+3. [Train version 2](#add-a-weekend-feature-and-train-version-2) with one more input, and [promote it](#promote-version-2).
+4. [Ask the assistant](#ask-the-assistant), [evaluate it](#evaluate-prompt-version-1), and [let only a better prompt through](#gate-prompt-version-2).
+5. [Turn a thumbs down into a test](#turn-a-thumbs-down-into-a-test).
+6. [Run the pipelines in Airflow](#run-the-pipelines-in-airflow), which also evaluates the assistant after every model change.
 
-### What you will build
+To start again at any point, [Clean up](#clean-up) removes everything the project created and keeps the services running.
 
-**Step 1: v1, end to end**
+[Concepts](docs/concepts.md) explains the ideas and the design choices, and [Data](docs/data.md) lists every table.
 
-1. [Backfill](docs/concepts.md#backfill-and-incremental-runs) two years of history, up to yesterday.
-2. Register v1's features.
-3. Train v1. It becomes the model in use, called the [champion](docs/concepts.md#model-registry-versions-and-evaluation).
-4. Forecast the next seven days.
-5. Load today's data, then forecast again.
-6. Load tomorrow's data, then forecast again. ([How❓](#load-a-day-and-forecast-again))
-7. Score v1's forecasts against what was measured.
+## Quick start
 
-**Step 2: v2, improving the model with more features**
-
-1. Run a [feature sweep](docs/concepts.md#choosing-features). It chooses a weekend flag and rejects past PM2.5 readings.
-2. Register v2's features.
-3. Train v2. It becomes the challenger, which predicts beside the champion.
-4. [Backtest](docs/concepts.md#backtesting) both models over the last 60 days.
-5. Compare their errors.
-6. Promote v2 to champion.
-
-**Step 3: monitoring and assistant**
-
-1. Open the monitoring tab, which charts both models against the measured values.
-2. Ask the assistant a question.
-3. Load another day, forecast, and refresh the app.
-
-Steps 1 to 3 run from the terminal. [Running the pipelines in Airflow](#running-the-pipelines-in-airflow) then runs the same steps on a schedule.
-
-To start again at any point, `python -m airq.stores.cleanup` removes everything this project has created and keeps the services running. See [Clean up](#clean-up).
-
-The three forecasts compared:
-
-| Forecast | Predicts from |
-|---|---|
-| baseline | yesterday's measured PM2.5, used as today's prediction |
-| v1 | the weather forecast: temperature, wind speed and hours of rain |
-| v2 | the weather forecast plus a weekend flag |
-
-The baseline is not a trained model. It is the error a model has to beat.
-
-### Tools
-
-| Tool | Role here |
-|---|---|
-| [desflow](https://github.com/jaehyeon-kim/desflow) | simulates hourly weather forecasts and PM2.5 readings, and writes all four feature tables ([docs](https://jaehyeon.me/desflow/)) |
-| Apache Iceberg | the open table format every table is stored in |
-| Iceberg REST catalog | records each table and the location of its current metadata; odctl runs Apache Iceberg's REST catalog server, which keeps that record in PostgreSQL |
-| SeaweedFS | an S3-compatible object store that holds the tables' data and metadata files |
-| Feast | the feature store |
-| XGBoost | the models |
-| MLflow | tracks training runs, and is the model registry |
-| Apache Airflow | runs the pipelines on a schedule |
-| Trino | a SQL query engine to look at the Iceberg tables |
-| NiceGUI, Strands and Ollama | the web app, its chat agent, and the local language model the agent uses |
-| [odctl](https://github.com/jaehyeon-kim/odctl) | starts all the services above with Docker Compose |
-
-## Environment setup
-
-You need Docker, [uv](https://docs.astral.sh/uv/) and Python. Run every command from this folder.
-
-### Python environment
-
-One virtual environment holds everything, including the `odctl` command:
+You need Docker with about 8 GB of memory for the services, [uv](https://docs.astral.sh/uv/) and Python 3.12. The assistant later needs [Ollama](https://ollama.com) and 16 GB more. Run every command from this folder.
 
 ```bash
-uv venv                             # create .venv
-source .venv/bin/activate           # activate it, in each new shell
-uv pip install -r requirements.txt
+uv venv --python 3.12 .venv          # create .venv
+source .venv/bin/activate            # activate it, in each new shell
+uv pip install -r requirements.txt   # the project's packages and the odctl command
+python -m airq.stack up              # start the services
 ```
 
-### Services
-
-```bash
-# 1. copy odctl's configuration into ./.odctl
-odctl init
-
-# 2. make the Airflow container install the packages the pipelines need
-printf '\n_AIRFLOW_PIP_DEPS="desflow[iceberg]>=1.0.0 dateparser==1.4.3"\n' >> .odctl/.env
-
-# 3. start the services
-odctl up catalog feast mlflow airflow trino
-```
-
-`odctl ps --all` lists the containers:
+`airq.stack up` starts the services with [odctl](https://github.com/jaehyeon-kim/odctl), which runs them in Docker, and gives Airflow's container the packages the pipelines need there later. Grafana shows dashboards and alerts for the services. The first start downloads the images and takes several minutes. It ends with:
 
 ```text
-🌟 Active Profiles: airflow, catalog, feast, mlflow, postgres, storage, trino, valkey
-
-┏━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━┳━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
-┃ Container       ┃ Service      ┃ State   ┃ Health  ┃ Ports                                                   ┃
-┡━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━╇━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┩
-│ airflow         │ airflow      │ running │ healthy │ 8085 → 8080/tcp                                         │
-│ feast-serve     │ feast-serve  │ running │ healthy │ 6566 → 6566/tcp                                         │
-│ feast-ui        │ feast-ui     │ running │ healthy │ 8890 → 8888/tcp                                         │
-│ iceberg-catalog │ catalog      │ running │ -       │ 8181 → 8181/tcp                                         │
-│ mlflow          │ mlflow       │ running │ healthy │ 5004 → 5000/tcp                                         │
-│ mlflow-serve    │ mlflow-serve │ running │ healthy │ 5003 → 5003/tcp                                         │
-│ odctl-init-deps │ init-deps    │ exited  │ -       │ -                                                       │
-│ postgres        │ postgres     │ running │ healthy │ 5432 → 5432/tcp                                         │
-│ seaweed         │ seaweed      │ running │ healthy │ 8333 → 8333/tcp, 8889 → 8888/tcp, 9333 → 9333/tcp       │
-│ seaweed-init    │ seaweed-init │ exited  │ -       │ -                                                       │
-│ trino           │ trino        │ running │ healthy │ 8080 → 8080/tcp                                         │
-│ valkey          │ valkey       │ running │ healthy │ 6379 → 6379/tcp                                         │
-└─────────────────┴──────────────┴─────────┴─────────┴─────────────────────────────────────────────────────────┘
+Ready. Log in with user / password:
+  Airflow   http://127.0.0.1:8085
+  MLflow    http://127.0.0.1:5004
+  Feast UI  http://127.0.0.1:8890/p/airq
+  Grafana   http://127.0.0.1:3004
 ```
 
-Run step 2 before the first `odctl up`, because Airflow reads the setting only when its container is created.
+Open Airflow at [http://127.0.0.1:8085](http://127.0.0.1:8085), MLflow at [http://127.0.0.1:5004](http://127.0.0.1:5004), the Feast UI at [http://127.0.0.1:8890/p/airq](http://127.0.0.1:8890/p/airq) and Grafana at [http://127.0.0.1:3004](http://127.0.0.1:3004). Dates in the data are UTC, and Airflow's pages show your own time zone.
 
-The web UIs:
+## ML side: forecasts and models
 
-- Airflow: [http://127.0.0.1:8085](http://127.0.0.1:8085), log in as `user` / `password`
-- MLflow: [http://127.0.0.1:5004](http://127.0.0.1:5004)
-- Feast: [http://127.0.0.1:8890/p/airq](http://127.0.0.1:8890/p/airq)
-- SeaweedFS file browser: [http://127.0.0.1:8889](http://127.0.0.1:8889)
+### Load two years of data
 
-The code also connects to the Iceberg catalog, SeaweedFS's S3 API and PostgreSQL. [`airq/core/config.py`](./airq/core/config.py) sets their addresses, so there is nothing to configure.
-
-## Step 1: v1 pipelines
-
-v1 predicts PM2.5 from the weather forecast alone. This step builds it end to end: data, features, a trained model and daily forecasts.
-
-### Backfill the history
-
-The feature pipeline writes four Iceberg tables in the `airq` namespace:
-
-- `weather_forecasts` and `observations`: the simulated hourly forecasts and PM2.5 readings.
-- `daily_weather`: the forecast for each day, averaged over its 24 hours. It has one row for each day and lead, where the lead is how many days ahead the forecast was made (1 to 7).
-- `daily_air_quality`: each day's mean PM2.5, which is what the models predict, with the weekend flag and the previous day's mean.
-
-The data is for one simulated station. [Data](docs/data.md) lists every column.
-
-One command, `python -m airq.feature.load`, does both the backfill and the daily run. It loads `--n-days` of data ending with `--until`, which defaults to yesterday (UTC). With `--reset`, it first recreates the tables, which replaces any data already there, and deletes the predictions made from it. It runs the desflow blueprint [`model.yaml`](airq/feature/model.yaml), which writes all four tables: each hour's forecasts and reading, and each day's daily rows when the day ends. The data is generated from a seed (default 42), so the same seed always gives the same values:
+A model learns from history, so the first job is two years of it. The feature pipeline simulates the station with desflow, a Python simulation library, and writes four tables in Iceberg, a table format on object storage. Load 730 days:
 
 ```bash
-python -m airq.feature.load --n-days 730 --seed 42 --reset
+python -m airq.feature.load --reset --n-days 730 --lag 2 --seed 42
 ```
 
-The blueprint checks every row before it is written, against the bounds in [`models.py`](airq/core/models.py), such as PM2.5 between 0 and 500. A row outside them stops the run, so an impossible value is never written.
+`--reset` creates the tables, and `--seed` fixes the simulation. The data ends on 8 December 2026, and `--lag 2` stops it 2 days earlier, which leaves two days to load later.
 
-![SeaweedFS file browser showing the folders of the four airq tables under warehouse/airq](images/seaweedfs-warehouse-airq.png)
+It prints the rows written to each table:
+
+```text
+{'observations': 17520, 'weather_forecasts': 122640, 'daily_weather': 5110, 'daily_air_quality': 729}
+```
+
+That is 24 hourly readings a day, 7 forecasts of each hour, one day's weather for each of the 7 forecasts, and one daily PM2.5 per day. The daily table has 729 rows, not 730, because each row holds the day before's PM2.5 too, and the first day has no day before it.
 
 ### Look at the data with Trino
 
-Trino is a SQL query engine. odctl's Trino, started with the other services, reads the same Iceberg catalog. Open its shell with:
+Before training on the tables, look at what they hold. Trino is a SQL query engine, and it reads the same Iceberg tables. Open its shell with:
 
 ```bash
 docker exec -it trino trino --catalog iceberg --schema airq
 ```
 
-Without `--catalog` and `--schema`, name tables in full as `iceberg.airq.<table>`, or run `USE iceberg.airq;` first. `SHOW TABLES;` and `DESCRIBE observations;` show what is there. Run `exit` or `quit` to leave the shell.
+`SHOW TABLES;` and `DESCRIBE observations;` show what is there. Run `exit` or `quit` to leave the shell.
 
 <details>
-<summary>Example queries on the backfilled tables</summary>
+<summary>Example queries on the loaded tables</summary>
 
-The span of the backfill. The last day should be yesterday (UTC). A 730-day backfill gives 729 rows. Each row holds the previous day's mean in `pm2_5_lag1`. The first day has no day before it, so it is skipped:
+The span of the load. The last hour is 23:00 on 6 December 2026, two days before the end:
 
 ```sql
-SELECT count(*) AS days, min(day) AS first_day, max(day) AS last_day
-FROM daily_air_quality;
+SELECT count(*) AS hours, min(ts) AS first_hour, max(ts) AS last_hour
+FROM observations;
 ```
 
-The forecast issued yesterday for the seven days after it, which is what inference reads:
+Seven forecasts for noon on the last day, each made a different number of days ahead:
 
 ```sql
-SELECT lead_days, day, temperature_2m, wind_speed_10m, wet_hours
-FROM daily_weather
-WHERE issued_on = current_date - INTERVAL '1' DAY
+SELECT lead_days, ts, temperature_2m, wind_speed_10m, precipitation
+FROM weather_forecasts
+WHERE ts = (SELECT date_trunc('day', max(ts)) + INTERVAL '12' HOUR FROM observations)
 ORDER BY lead_days;
 ```
 
-The weekend effect, which weather cannot explain:
+The weekday effect, which weather cannot explain. Weekend hours average 10.9 µg/m³, and weekday hours 17.2:
 
 ```sql
-SELECT is_weekend, round(avg(pm2_5), 1) AS pm2_5
+SELECT day_of_week(ts) >= 6 AS weekend, round(avg(pm2_5), 1) AS pm2_5
+FROM observations
+GROUP BY 1;
+```
+
+The last day's daily weather at every lead, each averaged from a forecast made on a different day:
+
+```sql
+SELECT lead_days, day, temperature_2m_mean, wind_speed_10m_mean, wet_hours
+FROM daily_weather
+WHERE day = (SELECT max(day) FROM daily_air_quality)
+ORDER BY lead_days;
+```
+
+The last week of the target, with the weekend flag and the previous day's mean:
+
+```sql
+SELECT day, pm2_5, is_weekend, pm2_5_lag1
 FROM daily_air_quality
-GROUP BY is_weekend;
+ORDER BY day DESC
+LIMIT 7;
 ```
 
 </details>
 
-### Register v1's features
+### Register the weather features
 
-Feast is the feature store. It serves features to training and inference through a **[feature view](docs/concepts.md#feature-groups-feature-views-entities-and-labels)**, a named set of features that a model reads. v1 reads one view, `weather_v1`: the temperature, wind speed and hours of rain in `daily_weather`. Two **entities** identify each row of the view: the station (`location_id`) and the lead (`lead_days`). The view and its entities are defined in [`feature_store.py`](airq/stores/feature_store.py). Register them once, and again after changing them:
+Training and forecasting must read the same inputs, or a model is scored on numbers it never sees in use. A feature store keeps a model's inputs in one place, so both read the same numbers. This project uses Feast.
+
+A feature view names the columns of a table that a model reads, here `weather_v1`: the day's mean temperature, mean wind speed and hours of rain. An entity is what a row is about, here the station and the lead time, how many days ahead a weather forecast was made. `plan` shows what `apply` would change:
 
 ```bash
-python -m airq.stores.feature_store --version v1
+python -m airq.stores.feature_store plan v1
+python -m airq.stores.feature_store apply v1
 ```
 
-The Feast UI at [http://127.0.0.1:8890/p/airq](http://127.0.0.1:8890/p/airq) then shows the project `airq` with the `weather_v1` view and its two entities. It also lists a third entity, `__dummy`, which Feast adds to every project; airq does not use it.
+```text
+Created project airq
+Created entity lead
+Created entity station
+Created feature view weather_v1
+Unchanged:
+Deploying infrastructure for weather_v1
+```
 
-![Feast UI listing the feature views of the project airq: weather_v1, with three features](images/feast-weather-v1.png)
+The list after `Unchanged:` is empty, because the project is new.
 
-The rows training learns from: each day's PM2.5 beside the lead-1 weather:
+The rows training learns from, in the Trino shell: each day's PM2.5 beside the lead-1 weather and the weekend flag:
 
 ```sql
-SELECT a.day, a.pm2_5, w.temperature_2m, w.wind_speed_10m, w.wet_hours
+SELECT a.day, a.pm2_5, w.temperature_2m_mean, w.wind_speed_10m_mean, w.wet_hours, a.is_weekend
 FROM daily_air_quality a
 JOIN daily_weather w ON w.day = a.day AND w.lead_days = 1
 ORDER BY a.day DESC
 LIMIT 7;
 ```
 
-### Train v1
+### Train version 1
 
-The training pipeline trains v1 and registers it in MLflow as a new version of the model `airq_pm25`:
-
-- **Data:** each day's measured PM2.5, with the [forecast issued the day before](docs/concepts.md#point-in-time-correct-training-data) (lead 1).
-- **Test days:** the last 20% of days are held out. The model trains on the earlier days, so it never sees the days it is tested on.
-- **Scores:** MAE, RMSE and R² for v1 and for the baseline, on the same test days. MAE, the mean absolute error, is how far a prediction is from the measured value, on average. The run also logs a feature importance plot.
-- **Alias:** an alias is a name that points at one version. The first version registered becomes the `champion`, which the inference pipeline uses. Training v1 again makes the new version the champion.
-- **Reproducibility:** the run records which [snapshot](docs/concepts.md#reproducible-training-data) of each Iceberg table it read, and keeps those snapshots, so the same training data can be read again later.
+How well does the weather alone predict PM2.5? Train a model on the weather features with XGBoost, a library of gradient-boosted decision trees. Training registers it in MLflow, which keeps every run, model and prompt:
 
 ```bash
 python -m airq.training.train --version v1
 ```
 
-The run is in MLflow at [http://127.0.0.1:5004](http://127.0.0.1:5004), under the experiment `airq`.
+MLflow prints log lines and warnings above the result, here and in later steps; the outputs below show only the result:
 
-![MLflow showing the registered model airq_pm25, with version 1 tagged feature_set v1 and the alias champion](images/mlflow-model-airq-pm25.png)
-
-![MLflow showing the v1 run's metrics for v1 and the baseline, and its parameters](images/mlflow-v1-run-metrics.png)
-
-![MLflow showing the v1 run's feature importance plot: temperature, then wind speed, then hours of rain](images/mlflow-v1-feature-importance.png)
-
-### Forecast
-
-Each inference run treats one date as today, called the **as-of date**, and predicts the seven days after it. It reads the forecasts made on that date through Feast, predicts with the champion, and writes the results to the Iceberg table `predictions`. Running a date again replaces its predictions.
-
-```bash
-python -m airq.inference.infer                                 # as of yesterday: today and the six days after it
+```text
+model version 1 is the champion
+mae              2.914
+rmse             3.569
+r2               0.181
+baseline_mae     3.680
+baseline_rmse    4.818
+baseline_r2     -0.493
 ```
 
-The latest forecast, seven days from each model version:
+The scores come from the last 20 percent of the days, which the model never saw:
 
-```sql
-SELECT model_version, day, pm2_5
-FROM predictions
-WHERE as_of = current_date - INTERVAL '1' DAY
-ORDER BY model_version, day;
-```
+- MAE is the mean absolute error in µg/m³.
+- RMSE, the root mean squared error, weighs large errors more.
+- R2 is the share of the day-to-day variation the model explains: 1 is perfect, and 0 is no better than always predicting the average.
 
-### Load a day and forecast again
+The baseline is the forecast that needs no model, "tomorrow equals today". Its R2 is below 0, because yesterday's level is a worse guess than the average. Version 1 beats it, but an R2 of 0.181 means it explains little. The champion is the version users get.
 
-Without `--reset`, the same command adds days to the existing tables: one day, yesterday, by default. It uses the backfill's seed and first day, which the backfill stored on the tables, so it continues the same data. desflow simulates again from the first day, so a day gets the same values as in the backfill, and writes only the day asked for. It upserts the rows on each table's keys, so running a day again replaces it.
+### Forecast and score
 
-Because the data is simulated, the daily run can also load days that have not happened yet. That lets you move time forward one day at a time:
+The test score comes from days held back in training. In use, the model forecasts from each new day of data, and those forecasts are what users read. A forecast starts from an as-of date, the last day with measured data, and covers the seven days after it. Forecast as of the newest day, then as of each of the last 60 days, and score the past forecasts against what was measured. That score is a hindcast:
 
 ```bash
-python -m airq.feature.load --until today        # load today
-python -m airq.inference.infer --as-of today     # forecast the seven days after it
-python -m airq.feature.load --until tomorrow     # load the next day
-python -m airq.inference.infer --as-of tomorrow
-```
-
-A day can be written as `YYYY-MM-DD` or as people say it: `today`, `yesterday`, `"3 days ago"`, `"last monday"` or `"20 September"`, all in UTC. The Airflow parameters and the app's chat accept the same phrases.
-
-### Score the forecasts
-
-The [hindcast](docs/concepts.md#batch-inference-and-hindcasts) compares the predictions with the PM2.5 measured since, and reports each model version's mean absolute error by lead:
-
-```bash
+python -m airq.inference.infer
+python -m airq.inference.infer --days 60
 python -m airq.inference.infer --hindcast
 ```
 
-Every prediction made for the last measured day, beside the measured value. At this point only the last two as-of dates have predicted it, so there are two rows; after the backtest in Step 2 there are seven, from seven days ahead to one:
-
-```sql
-SELECT p.model_version, p.lead_days, p.pm2_5 AS predicted, a.pm2_5 AS measured
-FROM predictions p
-JOIN daily_air_quality a ON a.day = p.day
-WHERE p.day = (SELECT max(day) FROM daily_air_quality)
-ORDER BY p.model_version, p.lead_days DESC;
+```text
+7 predictions for 1 as-of date(s), model versions [1]
+420 predictions for 60 as-of date(s), model versions [1]
+ model_version  predictions   mae  rmse
+             1          392 2.978 3.694
 ```
 
-Each model version's mean absolute error by lead, over every day that has a measurement. This is what the hindcast reports:
+Version 1 is off by about 3 µg/m³, as in its test. Only forecasts for days that have been measured count, so 392 of the 420 are scored.
 
-```sql
-SELECT p.model_version, p.lead_days, round(avg(abs(p.pm2_5 - a.pm2_5)), 2) AS mae, count(*) AS days
-FROM predictions p
-JOIN daily_air_quality a ON a.day = p.day
-GROUP BY 1, 2
-ORDER BY 1, 2;
-```
+### Load a day and forecast again
 
-## Step 2: v2 pipelines
-
-v2 improves v1 with more features. This step finds which features help, adds them, and compares v2 with v1 before putting it in use.
-
-### Choose the features
-
-The feature sweep tests which daily features to add to the weather. It records its results in MLflow as a run named `feature-sweep`, and registers no model:
+Each day, the feature pipeline adds the day before, and inference forecasts from it. Do that for the two days that `--lag` left out. Without `--reset`, the load continues the same simulation and replaces any day it loads again:
 
 ```bash
-python -m airq.training.sweep
+python -m airq.feature.load --until 2026-12-07
+python -m airq.inference.infer
+python -m airq.feature.load
+python -m airq.inference.infer
 ```
 
-Every error in this step is the mean absolute error (MAE) in µg/m³. The figures come from one run of these steps on 14 November 2026, with a 730-day backfill and seed 42. A backfill on another date covers other days, so its figures differ. The order does not change: the baseline has the highest error and v2 the lowest. [`test_ordering.py`](tests/training/test_ordering.py) checks that.
+Each load prints one day's rows, and each forecast seven days:
 
-The sweep's scores, on the same test days as v2's training below:
+```text
+{'observations': 24, 'weather_forecasts': 168, 'daily_weather': 7, 'daily_air_quality': 1}
+7 predictions for 1 as-of date(s), model versions [1]
+{'observations': 24, 'weather_forecasts': 168, 'daily_weather': 7, 'daily_air_quality': 1}
+7 predictions for 1 as-of date(s), model versions [1]
+```
 
-| Features | MAE |
-|---|---|
-| weather | 1.79 |
-| weather and weekend flag | 0.61 |
-| plus yesterday's PM2.5 | 0.62 |
-| plus the two days before | 0.64 |
-| plus the three days before | 0.66 |
+The second load stops at the last day of data, 8 December, and the forecasts now run to 15 December.
 
-The sweep keeps adding features while each one lowers the error by at least 5%. The weekend flag cuts the error by about two thirds, because the simulation raises PM2.5 on weekdays. Yesterday's PM2.5 then raises the error slightly instead of lowering it, so the sweep stops there, and v2 is the weather and the weekend flag.
+### Add a weekend feature and train version 2
 
-#### Past PM2.5 readings
-
-A forecast for day D+N can use a reading from N days before it at best. The sweep scores each lead with the reading that is actually available:
-
-| Days ahead | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
-|---|---|---|---|---|---|---|---|
-| without the reading | 0.63 | 0.77 | 0.74 | 0.84 | 0.73 | 0.85 | 0.90 |
-| with the reading | 0.63 | 0.75 | 0.72 | 0.86 | 0.73 | 0.84 | 0.92 |
-
-The reading changes the error by 0.02 or less at every lead. It lowers the error at three leads, raises it at two, and leaves it the same at the other two. In this simulation, PM2.5 depends on the day's weather and weekday plus random noise. Nothing carries over from the day before, so a past reading tells the model nothing new. Leaving past readings out also avoids needing one model per lead, and a forecast that a missing or late reading would stop.
-
-![MLflow showing the feature-sweep run: the MAE of each feature set, and the tag chosen: weather+weekend](images/mlflow-feature-sweep.png)
-
-### Register v2's features
-
-v2 reads two views, defined in [`feature_store.py`](airq/stores/feature_store.py):
-
-| View | Features | Used by |
-|---|---|---|
-| `weather_v1` | temperature, wind speed and hours of rain, from `daily_weather` | v1 and v2 |
-| `calendar_v2` | the weekend flag | v2 only |
-
-The two views get their values in different ways:
-
-| | Stored feature: `weather_v1` | On-demand feature: `calendar_v2` |
-|---|---|---|
-| Computed | by the feature pipeline, before anyone asks | by Feast, each time training or inference asks |
-| Computed from | the hourly weather forecasts | the date of the day asked for |
-| Kept | in the Iceberg table `daily_weather` | nowhere |
-
-The weekend flag has to be computed on demand, because inference predicts days that have no stored row yet. [Concepts](docs/concepts.md#three-kinds-of-data-transformation) explains why.
-
-Register v2's views. `weather_v1` is [unchanged](docs/concepts.md#versioning), so v1 keeps working:
+Version 1 misses something the weather cannot show: the simulated PM2.5 is higher on weekdays, from traffic. Version 2 adds a weekend flag. The flag comes from an on-demand feature view, `calendar_v2`, which Feast computes from the day each time it is asked, because forecasts need the flag for days that have no stored row. `plan` shows that version 1 keeps working, because `weather_v1` is unchanged:
 
 ```bash
-python -m airq.stores.feature_store --version v2
+python -m airq.stores.feature_store plan v2
+python -m airq.stores.feature_store apply v2
 ```
 
-![Feast UI listing the feature views of the project airq: weather_v1, and the on-demand view calendar_v2](images/feast-weather-v1-calendar-v2.png)
+```text
+Created on demand feature view calendar_v2
+Unchanged: lead, station, weather_v1
+Deploying infrastructure for weather_v1
+```
 
-### Train v2
+The Feast UI at [http://127.0.0.1:8890/p/airq](http://127.0.0.1:8890/p/airq) lists both views:
 
-Training v2 works as for v1, and scores the baseline again. Step 1 loaded two more days since v1 was trained, so v2's test days start one day later. v2 has a different feature set from the champion, so it becomes the `challenger`. Inference then predicts with both models, and writes both to `predictions`, told apart by `model_version`:
+![Feast UI listing the feature views of the project airq: weather_v1 with 3 features, and calendar_v2, on demand, with 1](images/feast-ui.png)
+
+Train version 2:
 
 ```bash
 python -m airq.training.train --version v2
 ```
 
-### Compare v1 and v2
-
-A backtest runs inference for each of a range of past dates, so both models have predictions for days that have been measured. The hindcast then scores them:
-
-```bash
-python -m airq.inference.infer --days 60                       # each of the last 60 days
-python -m airq.inference.infer --hindcast
+```text
+model version 2 is the challenger
+mae              1.249
+rmse             1.486
+r2               0.859
+baseline_mae     3.742
+baseline_rmse    4.890
+baseline_r2     -0.525
 ```
 
-The hindcast queries in [Score the forecasts](#score-the-forecasts) now return rows for both model versions.
+Version 2's MAE is less than half of version 1's. Its baseline differs from version 1's, because two more days are loaded, so its test days end two days later. It is the challenger, the version compared with the champion.
 
-#### Test scores
+### Promote version 2
 
-These figures come from the same run as the sweep. v1 and v2 are XGBoost models with default settings. Each training run holds out the last 20% of the days loaded so far for testing, and scores the baseline on the same days: 146 days for v1, and 147 for v2, which is trained after Step 1 loaded two more days:
-
-| Model | MAE | Baseline on the same days |
-|---|---|---|
-| v1 | 1.74 | 4.00 |
-| v2 | 0.65 | 4.01 |
-
-v1's error is well below the baseline's. PM2.5 follows the weather, and the forecast sees the weather change before it happens.
-
-v2's error is less than half of v1's. The simulation raises PM2.5 on weekdays, from traffic. The weather cannot show that, but the weekend flag can.
-
-#### Error by days ahead
-
-The backtest predicts seven days ahead from each of 60 past dates. All 60 fall inside the held-out test days, so neither model trained on them. Over the last 30 measured days:
-
-| Days ahead | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
-|---|---|---|---|---|---|---|---|
-| v1 | 1.90 | 1.92 | 2.00 | 2.01 | 2.03 | 1.91 | 2.32 |
-| v2 | 0.70 | 0.61 | 0.61 | 0.54 | 0.92 | 0.81 | 1.04 |
-
-v2 has the lower error at every lead. Over 30 days, neither model's error grows steadily with the lead.
-
-### Promote v2
-
-Promotion swaps the two aliases: v2 becomes the champion, and v1 becomes the challenger. Inference keeps predicting with both, so the app can still compare them.
+Version 2 is better on its test days, but users still get version 1, the champion. Swap the two roles:
 
 ```bash
 python -m airq.stores.model_registry promote
-python -m airq.inference.infer --as-of tomorrow --days 2       # forecast as of today and tomorrow, with v2 as the champion
 ```
 
-A promotion carries over to later training runs: training v2 again keeps it the champion, and training v1 again makes the new v1 the challenger.
+```text
+UserWarning: The aliases are swapped, but no inference will run: Airflow did not answer, or no uploaded DAG declares the asset airq_models
+{'champion': 2, 'challenger': 1}
+```
 
-## Step 3: monitoring and assistant
+`promote` also announces the `airq_models` asset, which starts a forecast in Airflow. Airflow has no pipelines yet, so the warning says that nothing ran, and you forecast with the commands below. MLflow's registry page, [http://127.0.0.1:5004/#/models/airq-pm25](http://127.0.0.1:5004/#/models/airq-pm25), shows each version's role and features:
 
-One web app, built with [NiceGUI](https://nicegui.io/), a Python framework that serves a web page and the code behind it from one process. It has two tabs:
+![MLflow's registry page of airq-pm25: version 2 with the alias champion and the features weather_v1 and calendar_v2, version 1 with the alias challenger and weather_v1](images/mlflow-registry.png)
 
-- **Monitoring:** the forecast against what was measured, and how accurate each model has been. A rising error is a sign of [drift](docs/concepts.md#drift).
-- **Assistant:** a chat that answers questions about the forecast, such as "what is the forecast for tomorrow?".
+Forecast the last 60 days with both versions, and score them:
 
-![The app's two tabs, the assistant, the local model and the shared queries over Iceberg and MLflow](images/app.png)
+```bash
+python -m airq.inference.infer --days 60
+python -m airq.inference.infer --hindcast
+```
 
-Both tabs use the same queries, in [`reports.py`](airq/app/reports.py), so a number in the chat always matches the charts.
+```text
+840 predictions for 60 as-of date(s), model versions [1, 2]
+ model_version  predictions   mae  rmse
+             1          392 3.017 3.751
+             2          392 1.579 2.046
+```
 
-### Before you start
+Both are scored on the same forecasts, and version 2's error is half of version 1's. Version 1's figures differ a little from the first hindcast, because the 60 days now end two days later.
 
-1. **Predictions to show:** the backtest from Step 2, `python -m airq.inference.infer --days 60`.
-2. **Ollama, with the assistant's model.** [Ollama](https://ollama.com/) runs open language models on your own machine. Start the desktop app or `ollama serve`, then pull the model once:
+### Watch it in the app
 
-   ```bash
-   ollama pull qwen3:4b-instruct
-   ```
-
-### Running the app
+The scores so far are figures in a terminal. The app draws them by day, so a version that starts to fail shows at once. Start the app in its own terminal, and open [http://127.0.0.1:8090](http://127.0.0.1:8090):
 
 ```bash
 python -m airq.app.ui
 ```
 
-Open [http://127.0.0.1:8090](http://127.0.0.1:8090). The header shows the model versions in use. To use another Ollama model that supports tool calls, pull it and start the app with `AIRQ_MODEL=<model> python -m airq.app.ui`.
+![The Monitoring tab: a table of the two versions, the champion's forecast against the measured PM2.5, the daily error of both versions, and the error by days ahead](images/app-monitoring.png)
 
-### Monitoring tab
+The Monitoring tab shows the same scores by day and by days ahead. Leave the app running.
 
-- **Forecast against measured:** the measured PM2.5 over the last 60 days, each model's one-day-ahead predictions for those days, and each model's latest seven-day forecast as a dashed line.
-- **Daily error:** each model's one-day-ahead error, one bar per day.
-- **Error by lead:** each model's average error over the last 30 days, for predictions made 1 to 7 days ahead.
+## AI side: the assistant
 
-![The app's Monitoring tab: measured PM2.5 with v1's and v2's one-day-ahead predictions and latest forecasts, their daily errors, and the error by lead](images/app-monitoring.png)
+### Ask the assistant
 
-### Assistant tab
+A table of forecasts answers few of the questions people ask, such as "will the weekend be cleaner?". The assistant answers them in words. It is a small language model that answers by calling four functions over the forecast tables. It runs on Ollama, a server that runs language models on your machine.
 
-Type a question and press Enter. The chat is a [Strands](https://strandsagents.com/) agent with four tools: `get_forecast`, `compare_forecast`, `get_observed` and `get_model_error`. The model answers each question by calling one of them, so every number comes from the data ([Concepts](docs/concepts.md#language-models-with-tools) explains how). The agent is in [`assistant.py`](airq/app/assistant.py).
-
-Questions it answers well:
-
-- What is the forecast for tomorrow?
-- Will PM2.5 be higher on Saturday than tomorrow?
-- What was the highest PM2.5 over the last seven days?
-- Which model has been more accurate over the last 30 days?
-
-![The app's Assistant tab answering "What is the forecast for tomorrow?" with the day, Sunday 2026-11-15, and the forecast value, 3.5 µg/m³](images/app-assistant.png)
-
-The default model, `qwen3:4b-instruct`, is small. If an answer is wrong, improve the tools or the prompt in [`assistant.py`](airq/app/assistant.py) rather than switching to a larger model.
-
-### Load another day
-
-With the app open, load a day and forecast from it in another terminal:
+The assistant needs a context of 8192 tokens: the model reads up to that many word pieces at once, the prompt, the question and the functions' replies together. Start Ollama with that context in its own terminal, pull the two models (2.5 GB and 6.6 GB), and check them:
 
 ```bash
-python -m airq.feature.load --until "in 2 days"
-python -m airq.inference.infer --as-of "in 2 days"
+OLLAMA_CONTEXT_LENGTH=8192 ollama serve    # in its own terminal
+ollama pull qwen3:4b-instruct              # the assistant
+ollama pull qwen3.5:9b-q4_K_M              # the judge of the evaluation, later
+python -m airq.stack check-models
 ```
 
-Press **Refresh** in the app, and the charts move forward one day.
-
-### Troubleshooting
-
-| What you see | Cause and fix |
-|---|---|
-| The chat shows `The assistant failed: All connection attempts failed` | Ollama is not running: start the desktop app or `ollama serve`. |
-| The chat shows `The assistant failed: model '...' not found` | The model has not been pulled: run `ollama pull` with the name in `AIRQ_MODEL`, or the default. |
-| The charts or the error table are empty | There are no predictions yet: run the backtest in [Before you start](#before-you-start). |
-| The header shows no model versions | No model is registered: run the training pipeline. |
-
-## Running the pipelines in Airflow
-
-Airflow runs the same pipelines as DAGs, its name for workflows, and runs them on a schedule. It is an alternative to the terminal commands in Steps 1 and 2: its backfill replaces the data those commands wrote. Run `python -m airq.stores.cleanup` first to start from an empty stack ([Clean up](#clean-up)).
-
-Airflow loads DAGs from the bucket `s3://airflow/dags`, and checks it for changes every 15 seconds. Copy the `dags` folder and the `airq` package its tasks import there, with the blueprint `airq/feature/model.yaml`, and copy them again whenever you change any of them:
-
-```bash
-export AWS_ACCESS_KEY_ID=user AWS_SECRET_ACCESS_KEY=password AWS_DEFAULT_REGION=us-east-1
-aws --endpoint-url http://127.0.0.1:8333 s3 sync . s3://airflow/dags --exclude "*" --include "airq/*.py" --include "airq/*.yaml" --include "dags/*.py" --delete
+```text
+Ollama answers, with a context of 8192 tokens. Pulled: qwen3:4b-instruct, qwen3.5:9b-q4_K_M
 ```
 
-`--delete` removes files you have deleted locally.
-
-The DAGs:
-
-| DAG | Runs | Parameters |
-|---|---|---|
-| `airq_features` | every day at 00:00 UTC, for the day before, one run at a time | `n_days` (1), `until`, `seed` and `reset`: when triggered |
-| `airq_training` | when triggered | `version` (v1 or v2, default v1) |
-| `airq_inference` | after each `airq_features` run, for the last day it loaded, and after each `airq_training` run, for the day before | `as_of`: when triggered |
-
-The steps map onto them in the same order:
-
-| Step | DAG | Parameters |
-|---|---|---|
-| Backfill the history | `airq_features` | `{"n_days": 730, "seed": 42, "reset": true}` |
-| Train v1 | `airq_training` | `{"version": "v1"}` |
-| Load a day | `airq_features` | `{"until": "today"}` |
-| Train v2 | `airq_training` | `{"version": "v2"}` |
-| Promote v2 | none: run `python -m airq.stores.model_registry promote` | |
-
-Registering the features with `python -m airq.stores.feature_store` also stays a terminal command, before each training step. Inference has no step of its own, because Airflow starts it after each daily run and each training run.
-
-In the Airflow UI at [http://127.0.0.1:8085](http://127.0.0.1:8085) (`user` / `password`), the DAGs appear with the tag `airq`. New DAGs start paused: unpause one, then trigger it. When `airq_features` is first unpaused, it runs straight away for the most recent day.
-
-![Airflow listing the three DAGs tagged airq, airq_features, airq_inference and airq_training, each with successful runs](images/airflow-airq-dags.png)
-
-The same from the terminal, in this order. Wait for each run to show `success` before you start the next, because each one reads what the one before it wrote. `dags unpause` prints a table that still shows `is_paused` as `True`; `docker exec airflow airflow dags list` shows `False` afterwards, and the DAG runs:
+The system prompt holds the instructions the model gets before each question, and MLflow's prompt registry keeps its versions. An alias is a name that points at one version, and the app uses the version that the alias `production` points at. Register version 1 and ask one question of each kind:
 
 ```bash
-# 1. the backfill; the scheduled run for yesterday goes first, then this one
-docker exec airflow airflow dags unpause airq_features
-docker exec airflow airflow dags trigger airq_features --conf '{"n_days": 730, "seed": 42, "reset": true}'
-docker exec airflow airflow dags list-runs airq_features        # wait for success
+python -m airq.app.prompts register
+python -m airq.app.assistant 'What is the forecast for tomorrow?'
+python -m airq.app.assistant 'What was PM2.5 yesterday?'
+python -m airq.app.assistant 'Will Saturday or Sunday have cleaner air?'
+python -m airq.app.assistant 'Which model has been more accurate over the last 30 days?'
+```
 
-# 2. v1's training; inference follows by itself
-python -m airq.stores.feature_store --version v1
-docker exec airflow airflow dags unpause airq_inference
-docker exec airflow airflow dags unpause airq_training
-docker exec airflow airflow dags trigger airq_training --conf '{"version": "v1"}'
-docker exec airflow airflow dags list-runs airq_inference       # wait for success
+```text
+prompt version 1 registered, production points at it
+Tomorrow, Thursday 2026-12-10, the forecast PM2.5 is 12.5 micrograms per cubic metre.
+Yesterday's measured PM2.5 was 17.7 micrograms per cubic metre.
+Saturday will have cleaner air than Sunday, as its PM2.5 level of 15.7 micrograms per cubic metre is 0.8 higher than Sunday's 14.9 micrograms per cubic metre.
+I cannot determine which model has been more accurate over the last 30 days because none of the available tools provide information about model accuracy or comparisons over time.
+```
 
-# 3. the daily run; inference follows by itself
-docker exec airflow airflow dags trigger airq_features --conf '{"until": "today"}'
-docker exec airflow airflow dags list-runs airq_inference       # wait for success
+Each answer is followed by a `trace` line, left out here. The first two answers are right. The third contradicts itself, since 15.7 is the higher value, and the fourth gives up though a function for it exists. The rest of this section measures these mistakes and fixes them.
 
-# 4. v2's training; inference follows by itself
-python -m airq.stores.feature_store --version v2
-docker exec airflow airflow dags trigger airq_training --conf '{"version": "v2"}'
-docker exec airflow airflow dags list-runs airq_inference       # wait for success
+### Read a trace
 
-# 5. promotion
+To fix a wrong answer, you need to see what the model did. Every answer is a trace in MLflow: each model call and function call, tagged with the prompt version and the model versions it explains. Print the newest one's tags:
+
+```bash
+python -m airq.app.assistant --tags last
+```
+
+```text
+{'airq.challenger_version': '1', 'airq.champion_version': '2', 'airq.model': 'ollama:qwen3:4b-instruct', 'airq.prompt_version': '1'}
+```
+
+MLflow's traces page, [http://127.0.0.1:5004/#/experiments/2/traces](http://127.0.0.1:5004/#/experiments/2/traces), shows each one:
+
+![MLflow's trace of the forecast question: the agent run, a model call, the get_forecast tool call and a second model call, with the question and the answer](images/mlflow-trace.png)
+
+### Evaluate prompt version 1
+
+Four questions cannot show whether a change to the prompt helps. An evaluation runs the assistant over a set of questions and scores each answer. Build the set, 56 questions on 8 dates, and evaluate version 1. It takes about 3 minutes:
+
+```bash
+python -m airq.app.evaluation build
+python -m airq.app.evaluation run --prompt 1
+```
+
+```text
+dataset airq-assistant-questions: 56 records
+{'value_correct': 0.839, 'tool_called': 0.929, 'names_day_and_value': 0.732, 'questions': 56, 'latency_seconds': 2.43, 'tokens': 1354}
+```
+
+Three scorers mark each answer:
+
+- `value_correct`: the numbers match the tables, and a comparison names the right day.
+- `tool_called`: the right function ran.
+- `names_day_and_value`: a judge, a second language model, checks that each value comes with its day. It misreads some answers, so its score is shown but does not decide anything.
+
+Version 1 gets 47 of 56 values right. The latency, in seconds per answer, depends on your machine.
+
+### Gate prompt version 2
+
+Version 2 adds rules for the questions version 1 got wrong. Register and evaluate it, then run the gate, which moves `production` only when the answers measurably improved:
+
+```bash
+python -m airq.app.prompts register-v2
+python -m airq.app.evaluation run --prompt 2
+python -m airq.app.evaluation gate --candidate 2 --baseline 1
+```
+
+```text
+prompt version 2 holds the rules
+{'tool_called': 1.0, 'value_correct': 1.0, 'names_day_and_value': 0.696, 'questions': 56, 'latency_seconds': 3.56, 'tokens': 1754}
+             scorer  baseline_mean  candidate_mean  changed  p_value
+names_day_and_value          0.732           0.696        6    0.688
+        tool_called          0.929           1.000        4    0.125
+      value_correct          0.839           1.000        9    0.004
+gate passed: production now points at prompt version 2
+```
+
+`value_correct` rose from 0.839 to 1.0. Nine answers changed, all from wrong to right. McNemar's test, which looks only at the answers that changed, gives p = 0.004, below the 0.05 the gate needs. [Concepts](docs/concepts.md#evaluation) explains the test and why the gate looks at `value_correct` alone. Ask the four questions again: the answers to the third and fourth are now right, with no code change.
+
+```text
+Saturday will have worse air than Sunday, as Saturday's PM2.5 level of 15.7 micrograms per cubic metre is higher than Sunday's 14.9 micrograms per cubic metre.
+The champion (model version 2) has been more accurate over the last 30 days, with a mean absolute error of 1.47, compared to the challenger (model version 1) with a mean absolute error of 3.16.
+```
+
+Reload the app's page. The Assistant tab now uses version 2, with a thumbs up and a thumbs down on each answer:
+
+![The Assistant tab: the question about the more accurate model and the answer naming the champion, with thumbs up and thumbs down buttons](images/app-assistant.png)
+
+### Turn a thumbs down into a test
+
+Users ask questions the evaluation set does not hold, and a wrong answer to one should become a test. A thumbs down in the app is feedback on the answer's trace. The same from the command line: ask, reject the newest answer, and merge the rejected questions into the evaluation set:
+
+```bash
+python -m airq.app.assistant 'Which day in the next 5 days has the cleanest air?'
+python -m airq.app.feedback send last --bad
+python -m airq.app.feedback merge
+```
+
+```text
+Thursday 2026-12-10 has the cleanest air with a PM2.5 level of 12.5 micrograms per cubic metre.
+sent a thumbs down on tr-1ab725cdac52e34943cf1ebb35414daf
+merged 1 rejected question into airq-assistant-questions
+```
+
+This answer is right, and the thumbs down only shows the path a wrong one takes. The set now has 57 questions, and the next evaluation includes the rejected one, scored against the tables like the others. The trace id differs on every run.
+
+## Run the pipelines in Airflow
+
+Airflow runs the same pipelines as DAGs, its name for scheduled pipelines, so nobody types the commands each day. Four DAGs replace the commands:
+
+| DAG | Starts | Runs |
+|---|---|---|
+| `airq_features` | every day at 00:00 UTC, or by hand with `n_days`, `until`, `lag`, `seed` and `reset` | `python -m airq.feature.load` |
+| `airq_training` | by hand, with `version` | `python -m airq.training.train` |
+| `airq_inference` | after each `airq_features` run and each model change | `python -m airq.inference.infer` |
+| `airq_assistant_eval` | after the forecasts that follow a model change | `python -m airq.app.evaluation run` |
+
+A DAG announces an asset, a named event, when it finishes, and the DAGs scheduled on that asset start, so no DAG calls another. Registering the features and promoting a version stay commands. Upload the DAGs and turn them on:
+
+```bash
+python -m airq.stack deploy-dags
+```
+
+```text
+DAG files uploaded: 34
+DAGs listed, with no import errors: airq_assistant_eval, airq_features, airq_inference, airq_training
+Unpaused: airq_features, airq_training, airq_inference, airq_assistant_eval
+```
+
+Nothing runs yet. `airq_features` first runs at the next 00:00 UTC and loads the day before it, but never a day after 8 December, the last day of data. The step below starts the other DAGs. Run `python -m airq.stack deploy-dags` again after you change a file in `dags` or `airq`.
+
+### Evaluate after every promotion
+
+A new champion changes the forecasts the assistant quotes, and nothing so far checks the assistant after that. `airq_assistant_eval` evaluates the assistant whenever new forecasts follow a model change, so a promotion that breaks the assistant shows up at once. Promote, which makes version 1 the champion again:
+
+```bash
 python -m airq.stores.model_registry promote
 ```
 
-If a DAG is missing, `docker exec airflow airflow dags list-import-errors` shows why.
+```text
+{'champion': 1, 'challenger': 2}
+```
 
-Each command may also print a line about connecting to the OpenTelemetry Collector, because odctl turns on Airflow's metrics. It does no harm. To hide it, add `-e AIRFLOW__METRICS__OTEL_ON=False` after `docker exec`.
+`promote` announces `airq_models`, so `airq_inference` forecasts with the new champion and `airq_assistant_eval` follows. The evaluation takes about 2 minutes and appears among the assistant's runs at [http://127.0.0.1:5004/#/experiments/2/runs](http://127.0.0.1:5004/#/experiments/2/runs). `python -m airq.app.evaluation report --prompt 2` prints its scores. Its `value_correct` can be a little under 1.0, for example 0.965 (55 of 57), because a small model does not answer the same way every time. Promote again to make version 2 the champion:
+
+```bash
+python -m airq.stores.model_registry promote
+```
+
+![Airflow's runs of airq_assistant_eval, both started by an asset and both successful, 2 minutes 12 seconds and 2 minutes 5 seconds](images/airflow-eval-runs.png)
+
+Airflow's assets page, [http://127.0.0.1:8085/assets](http://127.0.0.1:8085/assets), shows each asset's last event:
+
+![Airflow's assets page with airq_daily_features, airq_models and airq_forecasts and the time of their last events](images/airflow-assets.png)
+
+### Run everything in Airflow from an empty stack
+
+To run the ML side in Airflow instead of the terminal, clean up first, then start each run once the one before it has finished, because each reads what the one before it wrote:
+
+```bash
+python -m airq.stores.cleanup
+python -m airq.stack deploy-dags
+docker exec airflow airflow dags trigger airq_features --conf '{"n_days": 730, "lag": 2, "seed": 42, "reset": true}'
+python -m airq.stores.feature_store apply v1
+docker exec airflow airflow dags trigger airq_training --conf '{"version": "v1"}'
+docker exec airflow airflow dags trigger airq_features --conf '{"n_days": 2}'
+python -m airq.stores.feature_store apply v2
+docker exec airflow airflow dags trigger airq_training --conf '{"version": "v2"}'
+python -m airq.stores.model_registry promote
+```
+
+`docker exec airflow airflow dags list-runs <dag>` shows whether a run has finished. `airq_inference` follows each load and each training run by itself. `airq_assistant_eval` skips its runs here, because the clean-up removed the prompt and the evaluation set. The backfill takes about 20 seconds:
+
+![Airflow's list of airq_features runs, a 730-day backfill that took 20.1 seconds and a two-day load that took 2.09 seconds](images/airflow-runs.png)
+
+## Going further
+
+- **Which inputs matter.** `python -m airq.training.sweep` adds one input at a time and keeps it only when the error falls. The weekend flag cuts the error by more than half, and yesterday's PM2.5 lowers it by less than 1%. [Concepts](docs/concepts.md#which-inputs-matter) has its output.
+- **Another model.** The assistant is built on Pydantic AI, a Python library for language model agents. Set `AIRQ_MODEL` to a Pydantic AI model name, such as `ollama:qwen3.5:4b` or a hosted model. [Models](docs/models.md) compares four local models and shows how to test your own.
+- **Pipeline durations.** Grafana's Airflow dashboard at [http://127.0.0.1:3004/d/odctl-airflow](http://127.0.0.1:3004/d/odctl-airflow) shows the average duration of each pipeline's successful runs in the time range you pick. The panel adds up the increase in Airflow's run counts, so the first run of each pipeline after Airflow starts is not counted, and a pipeline with only that run shows no value.
+
+  ![Grafana's Airflow dashboard over the last hour: airq_features averaged 2.09 seconds and airq_inference 6.53 seconds, and airq_training shows no value](images/grafana-airflow-tasks.png)
+
+- **Traces in Tempo.** Each trace also goes to Tempo, the trace store behind Grafana, over OpenTelemetry, an open standard for sending traces. Open Grafana's Explore page at [http://127.0.0.1:3004/explore](http://127.0.0.1:3004/explore), choose the data source Tempo and the query type Trace ID, and paste the trace id of an answer without the `tr-` that the `trace` line starts with.
+
+  ![Grafana's Explore page showing an airq-assistant trace from Tempo, with the agent run, two model requests and the get_forecast tool call](images/grafana-trace.png)
+
+- **An alert on a failed evaluation.** The clean-up above removed the prompt and the evaluation set, so register them again, stop Ollama, and start the evaluation. The run fails at once, and Grafana's rule "Airflow DAG run failed" fires at its next check, which runs every minute, at [http://127.0.0.1:3004/alerting/list](http://127.0.0.1:3004/alerting/list).
+
+  ```bash
+  python -m airq.app.prompts register
+  python -m airq.app.evaluation build
+  # stop Ollama with Ctrl+C in its terminal, then:
+  docker exec airflow airflow dags trigger airq_assistant_eval
+  ```
+
+  Start Ollama again as in Ask the assistant.
+
+  ![Grafana's alert rule "Airflow DAG run failed" firing for airq_assistant_eval](images/grafana-alert.png)
+
+Things to try: run Clean up, then follow the ML side again from Load two years of data with another `--seed`, to see whether version 2 still beats version 1; ask the assistant whether a day's level is healthy, and add a function that answers it.
+
+## Glossary
+
+- Alias: a name that points at one version of a model or a prompt.
+- As-of date: the last day with measured data, from which a forecast starts.
+- Asset: a named Airflow event that starts the pipelines scheduled on it.
+- Baseline: the forecast that needs no model, "tomorrow equals today".
+- Challenger: the version compared with the champion.
+- Champion: the model version users get.
+- DAG: an Airflow pipeline.
+- Entity: what a row of a feature view is about, here the station and the lead time.
+- Evaluation: a run of the assistant over a set of questions, with a score for each answer.
+- Feature store: the one place where training and forecasting read a model's inputs.
+- Feature view: the columns of a table that a model reads.
+- Gate: the check that moves `production` only when answers measurably improved.
+- Hindcast: the score of past forecasts against what was measured.
+- Judge: a second language model that scores what code cannot.
+- Lead time: how many days ahead a weather forecast was made.
+- MAE, RMSE and R2: the mean absolute error, the root mean squared error, and the share of variation the model explains.
+- On-demand feature view: a view that Feast computes each time it is asked.
+- PM2.5: the mass of the smallest airborne particles in a cubic metre of air, in µg/m³.
+- Trace: the record of each model call and function call behind one answer.
+
+## Troubleshooting
+
+| What you see | Cause and fix |
+|---|---|
+| `ModuleNotFoundError: No module named 'airq'` | A command was not run from this folder. `cd` here and use `python -m`. |
+| `airq.stack deploy-dags` stops with an import error | A DAG file failed to load in Airflow. Fix the file and run `python -m airq.stack deploy-dags` again. |
+| The Monitoring tab is empty | No forecasts are stored yet. Run `python -m airq.inference.infer --days 60`. |
+| The Assistant tab says the prompt is not registered | Run `python -m airq.app.prompts register`, then reload the page. |
+| `The model server does not answer at ...` | Ollama is not running. Start it as in [Ask the assistant](#ask-the-assistant). |
+| After `promote`, `airq_assistant_eval` did not run | It is paused. Unpause it and promote again: an event for a paused pipeline is not kept. |
+| The gate says `assert_improved` failed | The new prompt did not improve `value_correct` with p below 0.05. `production` did not move. |
+| An evaluation takes much longer than 3 minutes | Ollama is swapping models in and out of memory. Check `ollama ps`, or evaluate with `--no-judge`, which leaves the gate unchanged. |
 
 ## Tests
 
-The tests need none of the services:
+The tests need none of the services and no Ollama:
 
 ```bash
 python -m pytest tests
 ```
 
-They cover the desflow blueprint (its own tests through `desflow test`, its rows, and a daily run against the backfill), the value bounds, Feast's point-in-time join, the training splits, the sweep's choice, inference, the champion and challenger handling, day phrases, the assistant's tools, and which DAG files the clean-up deletes. GitHub runs them, after the repository's lint checks, on every push to `main`.
+```text
+77 passed, 2 warnings
+```
+
+The two warnings come from MLflow and Ibis, libraries the project uses, about their own deprecated calls. The tests check, for example, that the simulation gives the same values for the same seed and day, that a forecast fails instead of predicting from missing values, that two versions are scored on the same forecasts, and that the scorers pass and fail the answers they should.
 
 ## Clean up
 
-`python -m airq.stores.cleanup` removes everything this project has written, and keeps the services running:
+`python -m airq.stores.cleanup` removes everything this project has created and keeps the services running, so you can start again from [Load two years of data](#load-two-years-of-data):
 
-- **Airflow:** the DAG files in `s3://airflow/dags`, then the DAGs and their run history.
-- **MLflow:** the model `airq_pm25`, and the runs and files of the experiment `airq`. The experiment stays, empty, because MLflow does not let a deleted experiment's name be used again.
-- **Feast:** the project `airq`, with its entities and views.
-- **Iceberg:** the tables in the `airq` namespace, the namespace, and their files in SeaweedFS.
-
-It touches nothing else on the stack. Run it to retry the steps from the start, without restarting the services:
+- **Airflow:** the DAG files, then the DAGs and their runs.
+- **MLflow:** the registered model, the prompt, the evaluation dataset, and the runs, traces and files of both experiments. The experiments stay, empty, because MLflow does not let a deleted experiment's name be used again.
+- **Feast:** the project's entities and views.
+- **Iceberg:** the tables, the namespace and their files.
 
 ```bash
 python -m airq.stores.cleanup
 ```
 
+Running it twice is safe: a part that is already gone is skipped.
+
 ## Tear down
+
+Stop the app with Ctrl+C, then:
 
 ```bash
 odctl down --all --volumes          # answer y; --volumes also deletes the data
 deactivate
-rm -rf .venv
+rm -rf .venv .odctl
 ```
+
+Ollama and its models stay on your machine.

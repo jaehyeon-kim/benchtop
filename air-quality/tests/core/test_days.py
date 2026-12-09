@@ -1,51 +1,36 @@
+"""The project's dates do not depend on the day it is run, unless it is asked to follow the clock."""
+
 from datetime import date
 
 import pytest
 
-from airq.core.days import resolve
-
-SATURDAY = date(2026, 9, 26)
+from airq.core import config, days
 
 
-@pytest.mark.parametrize(
-    ("phrase", "forward", "expected"),
-    [
-        ("today", True, date(2026, 9, 26)),
-        ("Tomorrow", True, date(2026, 9, 27)),
-        ("yesterday", False, date(2026, 9, 25)),
-        ("3 days ago", False, date(2026, 9, 23)),
-        ("in 2 days", True, date(2026, 9, 28)),
-        ("5 days ahead", True, date(2026, 10, 1)),
-        ("monday", True, date(2026, 9, 28)),
-        ("monday", False, date(2026, 9, 21)),
-        ("saturday", True, SATURDAY),
-        ("next saturday", True, date(2026, 10, 3)),
-        ("last saturday", False, date(2026, 9, 19)),
-        ("2026-09-20", False, date(2026, 9, 20)),
-    ],
-)
-def test_resolve_day(phrase, forward, expected):
-    """Verify that the common day phrases resolve to the right date."""
-    assert resolve(phrase, SATURDAY, forward) == expected
+def test_the_last_day_is_the_fixed_end_date(monkeypatch):
+    monkeypatch.setattr(config, "END_DATE", "2026-12-08")
+    assert days.last_day() == date(2026, 12, 8)
+    assert days.today() == date(2026, 12, 9)
 
 
-def test_unreadable_day_raises():
-    """Verify that an unreadable day phrase raises ValueError."""
-    with pytest.raises(ValueError):
-        resolve("the other day", SATURDAY)
+def test_the_end_date_yesterday_follows_the_clock(monkeypatch):
+    monkeypatch.setattr(config, "END_DATE", "yesterday")
+    assert days.last_day() == days.yesterday()
 
 
 @pytest.mark.parametrize(
-    ("phrase", "forward", "expected"),
+    ("text", "expected"),
     [
-        ("three days ago", False, date(2026, 9, 23)),
-        ("a week ago", False, date(2026, 9, 19)),
-        ("day before yesterday", False, date(2026, 9, 24)),
-        ("this weekend", True, SATURDAY),
-        ("last weekend", False, date(2026, 9, 19)),
-        ("20 September", False, date(2026, 9, 20)),
+        ("", date(2026, 12, 8)),
+        ("2026-11-01", date(2026, 11, 1)),
     ],
 )
-def test_resolve_wider_phrases(phrase, forward, expected):
-    """Verify that phrases passed on to dateparser resolve to the right date."""
-    assert resolve(phrase, SATURDAY, forward) == expected
+def test_the_end_of_a_load_is_the_end_date_or_the_date_given(
+    monkeypatch, text, expected
+):
+    monkeypatch.setattr(config, "END_DATE", "2026-12-08")
+    assert days.parse_until(text) == expected
+
+
+def test_the_end_of_a_load_can_be_yesterday():
+    assert days.parse_until("yesterday") == days.yesterday()

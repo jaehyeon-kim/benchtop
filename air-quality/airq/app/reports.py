@@ -1,197 +1,171 @@
-"""Queries shared by the Monitoring tab and the assistant.
+"""Queries over the Iceberg tables and MLflow that the monitoring tab and the assistant share."""
 
-They return the models in use, the forecast, the measured PM2.5 and the error of
-past predictions. They read Iceberg and MLflow and never write.
-"""
-
+from dataclasses import dataclass
 from datetime import date, timedelta
 
 import pandas as pd
 
-from airq.core.config import CHALLENGER, CHAMPION, PREDICTIONS, TABLES
-from airq.core.models import DailyAirQuality, Prediction
-from airq.inference.infer import errors, score
-from airq.stores import model_registry
-from airq.stores.iceberg import catalog
+from airq.stores import iceberg, model_registry
 
 
-def _scan(identifier: str) -> pd.DataFrame:
+def measured() -> pd.DataFrame:
+    """Returns the mean PM2.5 of each measured day, as `day` and `pm2_5`."""
+    frame = iceberg.read("daily_air_quality", columns=("day", "pm2_5"))
+    return frame.sort_values("day").reset_index(drop=True)
+
+
+def latest_as_of() -> date:
+    """Returns the latest measured day, which is the newest as-of date a forecast can have."""
+    return measured()["day"].max().date()
+
+
+def scored() -> pd.DataFrame:
+    """Returns every stored prediction whose day has been measured, with its error.
+
+    The columns are `as_of`, `day`, `lead_days`, `model_version`, `predicted`, `measured` and
+    `error` (the absolute error). A hindcast is this table: yesterday's forecasts scored against
+    the measurements that arrive afterwards. Only the versions that hold a role (`champion` or
+    `challenger`) are scored, and only on the forecasts that every one of them with stored
+    forecasts made, so they are scored on the same days. A served version with no forecasts yet,
+    as right after a retraining, is left out until it has some, so the other version can still be
+    scored. A version that was retired after a retraining still has old rows in the table, and it
+    takes no part.
     """
-    Reads a whole Iceberg table.
-
-    A table that does not exist yet gives an empty frame with its columns. This
-    happens to the predictions table straight after a backfill.
-
-    Args:
-        identifier (str): The table name, such as `airq.predictions`.
-
-    Returns:
-        pd.DataFrame: The table's rows.
-    """
-    cat = catalog()
-    if not cat.table_exists(identifier):
-        model = {name: model for model, name in TABLES.items()}.get(
-            identifier, Prediction
-        )
-        return pd.DataFrame(columns=list(model.model_fields))
-    return cat.load_table(identifier).scan().to_pandas()
-
-
-def served_models() -> list[dict]:
-    """
-    Lists the models the aliases point at.
-
-    Returns:
-        list[dict]: The champion, then the challenger when one is set. Each has its
-            `alias`, `version` and `feature_set`.
-    """
-    return [
-        {"alias": alias, "version": v.version, "feature_set": v.tags["feature_set"]}
-        for alias, v in model_registry.served()
+    predictions = iceberg.read("predictions").rename(
+        columns={"pm2_5_predicted": "predicted"}
+    )
+    frame = predictions.merge(
+        measured().rename(columns={"pm2_5": "measured"}), on="day"
+    )
+    frame["error"] = (frame["predicted"] - frame["measured"]).abs()
+    served = set(model_registry.versions().values())
+    if served:
+        frame = frame[frame["model_version"].isin(served)]
+    versions = frame["model_version"].nunique()
+    made_by = frame.groupby(["as_of", "day"])["model_version"].transform("nunique")
+    frame = frame[made_by == versions]
+    columns = [
+        "as_of",
+        "day",
+        "lead_days",
+        "model_version",
+        "predicted",
+        "measured",
+        "error",
     ]
+    return (
+        frame[columns]
+        .sort_values(["day", "lead_days", "model_version"])
+        .reset_index(drop=True)
+    )
 
 
-def _with_alias(frame: pd.DataFrame) -> pd.DataFrame:
+def error_by_version() -> pd.DataFrame:
+    """Returns the scored predictions, counted and averaged for each model version."""
+    frame = scored()
+    frame["squared"] = frame["error"] ** 2
+    grouped = frame.groupby("model_version").agg(
+        predictions=("error", "size"), mae=("error", "mean"), mse=("squared", "mean")
+    )
+    grouped["rmse"] = grouped["mse"] ** 0.5
+    return grouped.drop(columns="mse").reset_index()
+
+
+def error_by_lead() -> pd.DataFrame:
+    """Returns the mean absolute error for each model version and each number of days ahead."""
+    frame = scored()
+    return frame.groupby(["model_version", "lead_days"], as_index=False).agg(
+        mae=("error", "mean")
+    )
+
+
+def daily_error(lead_days: int = 1) -> pd.DataFrame:
+    """Returns the mean absolute error of each day's forecast at one lead, for each model version."""
+    frame = scored()
+    frame = frame[frame["lead_days"] == lead_days]
+    return frame.groupby(["day", "model_version"], as_index=False).agg(
+        mae=("error", "mean")
+    )
+
+
+@dataclass(frozen=True)
+class Forecast:
+    """The champion's forecast for one day, with the as-of date it was made on."""
+
+    day: date
+    value: float
+    as_of: date
+    lead_days: int
+    model_version: int
+
+
+def champion_forecast(day: date, today: date) -> Forecast | None:
+    """Returns the champion's forecast for a day as known on `today`, or None when there is none.
+
+    The forecast is the newest one made on or before the day before `today`, because a forecast
+    made later is not known yet.
     """
-    Adds an `alias` column to rows that have a `model_version`.
-
-    A version with no alias gets an empty string.
-
-    Args:
-        frame (pd.DataFrame): Rows with a `model_version` column.
-
-    Returns:
-        pd.DataFrame: The rows with an `alias` column.
-    """
-    served = pd.DataFrame(served_models(), columns=["alias", "version", "feature_set"])
-    served = served[["alias", "version"]].rename(columns={"version": "model_version"})
-    joined = frame.merge(served, on="model_version", how="left")
-    return joined.assign(alias=joined["alias"].fillna(""))
-
-
-def forecast(as_of: date | None = None) -> pd.DataFrame:
-    """
-    Returns the forecast that was available on a date.
-
-    Args:
-        as_of (date | None): The date. The latest run made on or before it is
-            returned. If None, the latest run of all is returned.
-
-    Returns:
-        pd.DataFrame: One row per model version and day predicted, with its alias.
-            Empty if no run was made by `as_of`.
-    """
-    predictions = _scan(PREDICTIONS)
-    if as_of is not None:
-        predictions = predictions[predictions["as_of"] <= as_of]
-    if predictions.empty:
-        return predictions
-    rows = predictions[predictions["as_of"] == predictions["as_of"].max()]
-    columns = ["as_of", "day", "lead_days", "pm2_5", "model_version"]
-    return _with_alias(rows[columns].sort_values(["model_version", "day"]))
-
-
-def observed(start: date, end: date) -> pd.DataFrame:
-    """
-    Returns the measured daily mean PM2.5 for a range of days.
-
-    Args:
-        start (date): The first day, included.
-        end (date): The last day, included.
-
-    Returns:
-        pd.DataFrame: The `day` and `pm2_5` columns, sorted by day.
-    """
-    daily = _scan(TABLES[DailyAirQuality])
-    rows = daily[(daily["day"] >= start) & (daily["day"] <= end)]
-    return rows[["day", "pm2_5"]].sort_values("day", ignore_index=True)
-
-
-def last_measured_day() -> date | None:
-    """
-    Returns the latest day that has a measured daily mean.
-
-    Returns:
-        date | None: The day, or None before the first reading.
-    """
-    days = _scan(TABLES[DailyAirQuality])["day"]
-    return None if days.empty else days.max()
-
-
-def history(days: int) -> pd.DataFrame:
-    """
-    Returns the 1-day-ahead predictions beside the measured values.
-
-    Args:
-        days (int): How many days to cover, counted back from the last measured day.
-
-    Returns:
-        pd.DataFrame: One row per model version and day, with the prediction, the
-            measured value and the absolute error.
-    """
-    daily = _scan(TABLES[DailyAirQuality])
-    joined = errors(_scan(PREDICTIONS), daily)
-    if daily.empty:
-        return joined
-    start = daily["day"].max() - timedelta(days=days - 1)
-    rows = joined[(joined["lead_days"] == 1) & (joined["day"] >= start)]
-    return rows.sort_values(["model_version", "day"], ignore_index=True)
-
-
-def model_error(days: int = 30) -> pd.DataFrame:
-    """
-    Returns each model version's mean absolute error for each lead, with its alias.
-
-    Args:
-        days (int): How many days to score, counted back from the last measured day.
-
-    Returns:
-        pd.DataFrame: The rows of `infer.score`, with each version's alias.
-    """
-    return _with_alias(score(_scan(PREDICTIONS), _scan(TABLES[DailyAirQuality]), days))
-
-
-def error_by_lead(days: int = 30) -> pd.DataFrame:
-    """
-    Returns the champion's and the challenger's error side by side, for each lead.
-
-    The lower one is named, so the reader does not have to compare the numbers.
-
-    Args:
-        days (int): How many days to score, counted back from the last measured day.
-
-    Returns:
-        pd.DataFrame: One row per lead, with `champion_mae`, `challenger_mae` and
-            `lower_error`. A missing model gives NaN.
-    """
-    table = model_error(days)
-    table = table[table["alias"] != ""]
-    wide = table.pivot(index="lead_days", columns="alias", values="mae")
-    for alias in (CHAMPION, CHALLENGER):
-        if alias not in wide:
-            wide[alias] = float("nan")
-    wide = wide[[CHAMPION, CHALLENGER]].add_suffix("_mae").reset_index()
-    wide["lower_error"] = [
-        _lower(c, h) for c, h in zip(wide[f"{CHAMPION}_mae"], wide[f"{CHALLENGER}_mae"])
+    champion = model_registry.versions().get("champion")
+    if champion is None:
+        return None
+    frame = iceberg.read("predictions")
+    frame = frame[
+        (frame["model_version"] == champion)
+        & (frame["day"] == pd.Timestamp(day))
+        & (frame["as_of"] <= pd.Timestamp(today - timedelta(days=1)))
     ]
-    return wide
+    if frame.empty:
+        return None
+    row = frame.sort_values("as_of").iloc[-1]
+    return Forecast(
+        day,
+        float(row["pm2_5_predicted"]),
+        row["as_of"].date(),
+        int(row["lead_days"]),
+        int(champion),
+    )
 
 
-def _lower(champion: float, challenger: float) -> str:
+def observed(day: date, today: date) -> float | None:
+    """Returns the measured mean PM2.5 of a day that ended before `today`, or None."""
+    if day >= today:
+        return None
+    frame = measured()
+    found = frame[frame["day"] == pd.Timestamp(day)]
+    return float(found["pm2_5"].iloc[0]) if not found.empty else None
+
+
+def model_error(today: date, last_days: int = 30) -> dict[str, tuple[int, float]]:
+    """Returns the mean absolute error of each role's forecasts one day ahead over the last days before `today`.
+
+    The result maps `champion` and `challenger` to their model version and error. A role with no
+    scored forecast in the window is left out.
     """
-    Names the model with the lower error.
+    roles = model_registry.versions()
+    frame = scored()
+    window = frame[
+        (frame["lead_days"] == 1)
+        & (frame["day"] < pd.Timestamp(today))
+        & (frame["day"] >= pd.Timestamp(today - timedelta(days=last_days)))
+    ]
+    result = {}
+    for role, version in roles.items():
+        errors = window[window["model_version"] == version]["error"]
+        if not errors.empty:
+            result[role] = (version, float(errors.mean()))
+    return result
 
-    Args:
-        champion (float): The champion's error, NaN when it has none.
-        challenger (float): The challenger's error, NaN when it has none.
 
-    Returns:
-        str: "champion", "challenger" or "equal". A model without an error loses.
-    """
-    if pd.isna(challenger):
-        return CHAMPION
-    if pd.isna(champion):
-        return CHALLENGER
-    if champion == challenger:
-        return "equal"
-    return CHAMPION if champion < challenger else CHALLENGER
+def forecast_and_measured(
+    model_version: int, lead_days: int = 1, last_days: int = 30
+) -> pd.DataFrame:
+    """Returns the forecast and the measured value for each of the last days, for one version and lead."""
+    frame = scored()
+    frame = frame[
+        (frame["model_version"] == model_version) & (frame["lead_days"] == lead_days)
+    ]
+    return (
+        frame.sort_values("day")
+        .tail(last_days)[["day", "predicted", "measured"]]
+        .reset_index(drop=True)
+    )

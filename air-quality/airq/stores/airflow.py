@@ -1,48 +1,62 @@
-"""The Airflow deployment of the pipelines: the DAG files in SeaweedFS and the DAGs' records."""
-
-import logging
-import time
+"""Airflow's REST API as your machine reaches it: a login token, and posting an asset event."""
 
 import requests
 
-from airq.core.config import AIRFLOW_PASSWORD, AIRFLOW_URL, AIRFLOW_USER, DAG_IDS
-from airq.stores import s3 as s3_store
+from airq.core import config
 
-logger = logging.getLogger(__name__)
-
-_DAGS_BUCKET = "airflow"
-# The upload puts the `airq` package under `dags/airq/` and the DAG files, named
-# `airq_*.py`, under `dags/dags/`. Only these prefixes belong to this project.
-_DAGS_PREFIXES = ("dags/airq/", "dags/dags/airq_")
-_STALE_TIMEOUT = 90  # seconds to wait for Airflow to notice the removed DAG files
+TIMEOUT = 30
 
 
-def delete_dags(s3) -> None:
-    """
-    Deletes the DAG files, waits for Airflow to mark the DAGs stale, then deletes them.
+def token() -> str:
+    """Returns a short-lived API token for the stack's Airflow login."""
+    reply = requests.post(
+        f"{config.AIRFLOW_URL}/auth/token",
+        json={"username": config.AIRFLOW_USER, "password": config.AIRFLOW_PASSWORD},
+        timeout=TIMEOUT,
+    )
+    reply.raise_for_status()
+    return reply.json()["access_token"]
 
-    A DAG whose file still exists would be added back, so the files go first.
+
+def headers() -> dict[str, str]:
+    return {"Authorization": f"Bearer {token()}"}
+
+
+def asset_id(name: str) -> int | None:
+    """Returns the id of the asset with this name, or None when no uploaded DAG declares it."""
+    reply = requests.get(
+        f"{config.AIRFLOW_URL}/api/v2/assets",
+        params={"name_pattern": name},
+        headers=headers(),
+        timeout=TIMEOUT,
+    )
+    reply.raise_for_status()
+    found = [asset["id"] for asset in reply.json()["assets"] if asset["name"] == name]
+    return found[0] if found else None
+
+
+def update_asset(name: str, reason: str) -> bool:
+    """Posts an event for an asset, which starts every DAG scheduled on it.
 
     Args:
-        s3 (boto3.resources.base.ServiceResource): The S3 resource.
+        name: The asset's name, such as `airq_models`.
+        reason: Why the asset changed, kept on the event.
+
+    Returns:
+        Whether the event was posted. It is not when Airflow has no DAG that declares the asset,
+        which is the case until the DAGs are uploaded.
     """
-    removed = sum(s3_store.delete_prefix(s3, _DAGS_BUCKET, p) for p in _DAGS_PREFIXES)
-    logger.info("Airflow: deleted %d files from s3://%s/dags/", removed, _DAGS_BUCKET)
-    token = requests.post(
-        f"{AIRFLOW_URL}/auth/token",
-        json={"username": AIRFLOW_USER, "password": AIRFLOW_PASSWORD},
-        timeout=30,
-    ).json()["access_token"]
-    headers = {"Authorization": f"Bearer {token}"}
-    for dag_id in DAG_IDS:
-        url = f"{AIRFLOW_URL}/api/v2/dags/{dag_id}"
-        deadline = time.monotonic() + _STALE_TIMEOUT
-        while True:
-            response = requests.get(url, headers=headers, timeout=30)
-            if response.status_code == 404:
-                break  # already deleted
-            if response.json().get("is_stale") or time.monotonic() > deadline:
-                requests.delete(url, headers=headers, timeout=30).raise_for_status()
-                logger.info("Airflow: deleted %s and its runs", dag_id)
-                break
-            time.sleep(5)
+    try:
+        found = asset_id(name)
+    except requests.ConnectionError:
+        return False
+    if found is None:
+        return False
+    reply = requests.post(
+        f"{config.AIRFLOW_URL}/api/v2/assets/events",
+        json={"asset_id": found, "extra": {"reason": reason}},
+        headers=headers(),
+        timeout=TIMEOUT,
+    )
+    reply.raise_for_status()
+    return True

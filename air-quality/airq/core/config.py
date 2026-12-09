@@ -1,73 +1,96 @@
-"""Settings shared by the pipelines, the app and the tests.
+"""Settings used by more than one module. Each reads its environment variable, with a local default.
 
-On the host, importing this module sets environment variables that point the code at the
-odctl services on 127.0.0.1. It avoids localhost, because with IPv6 enabled in Docker
-some services reset connections to the IPv6 address of localhost. Inside a container it
-changes nothing, because odctl already sets the container addresses there.
+The defaults are the addresses a process on your machine uses. Airflow's container sets the same
+variables to its own addresses in odctl's compose file, so one module runs in both places.
 """
 
 import os
+from pathlib import Path
 
-from pydantic import BaseModel
+# The folder that holds `airq/`, `dags/` and `.odctl/`.
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
-from airq.core.models import DailyAirQuality, DailyWeather, Observation, WeatherForecast
-
-if not os.path.exists("/.dockerenv"):  # Docker creates this file in every container
-    os.environ.update(
-        {
-            "PYICEBERG_CATALOG__ODCTL__TYPE": "rest",
-            "PYICEBERG_CATALOG__ODCTL__URI": "http://127.0.0.1:8181",
-            "PYICEBERG_CATALOG__ODCTL__WAREHOUSE": "s3://warehouse/",
-            "PYICEBERG_CATALOG__ODCTL__S3__ENDPOINT": "http://127.0.0.1:8333",
-            "PYICEBERG_CATALOG__ODCTL__S3__ACCESS_KEY_ID": "user",
-            "PYICEBERG_CATALOG__ODCTL__S3__SECRET_ACCESS_KEY": "password",
-            "PYICEBERG_CATALOG__ODCTL__S3__REGION": "us-east-1",
-            "PYICEBERG_CATALOG__ODCTL__S3__PATH_STYLE_ACCESS": "true",
-            "MLFLOW_TRACKING_URI": "http://127.0.0.1:5004",
-            # The server hands out download links to http://seaweed:8333, which
-            # the host cannot resolve; this sends model downloads through it.
-            "MLFLOW_ENABLE_PROXY_MULTIPART_DOWNLOAD": "false",
-            "FEAST_REGISTRY": "postgresql+psycopg://user:password@127.0.0.1:5432/feast",
-        }
-    )
-
-CATALOG = "odctl"  # the PyIceberg catalog name the variables above configure
-DEFAULT_SEED = 42
-STATION = "station-1"
-LEADS = range(1, 8)  # forecast lead times, in days
-
+STATION_ID = "syd-01"
 NAMESPACE = "airq"
-# The feature pipeline's tables; the backfill recreates exactly these.
-TABLES: dict[type[BaseModel], str] = {
-    Observation: f"{NAMESPACE}.observations",
-    WeatherForecast: f"{NAMESPACE}.weather_forecasts",
-    DailyWeather: f"{NAMESPACE}.daily_weather",
-    DailyAirQuality: f"{NAMESPACE}.daily_air_quality",
-}
-PREDICTIONS = f"{NAMESPACE}.predictions"  # written by the inference pipeline
-# Table properties the backfill writes and the daily run reads, so the daily run
-# generates from the same first hour with the same seed as the backfill did.
-ORIGIN_PROPERTY = "airq.origin"
-SEED_PROPERTY = "airq.seed"
-
 FEAST_PROJECT = "airq"
-EXPERIMENT = "airq"  # MLflow experiment of the sweep and training runs
-MODEL_NAME = "airq_pm25"  # registered model in MLflow
-CHAMPION = "champion"  # alias of the version inference serves
-CHALLENGER = "challenger"  # alias of the version inference predicts beside it
-# Airflow asset the daily run updates and the inference DAG is scheduled on.
-DAILY_FEATURES_ASSET = "airq_daily_features"
-# Airflow asset training updates; the inference DAG is scheduled on it too.
-MODELS_ASSET = "airq_models"
-# The DAGs in dags/, by id; the clean-up deletes their records in Airflow.
-DAG_IDS = ("airq_features", "airq_training", "airq_inference")
-AIRFLOW_URL = "http://127.0.0.1:8085"  # the Airflow API, from the host
-AIRFLOW_USER, AIRFLOW_PASSWORD = "user", "password"
 
-# The forecast assistant's model: an Ollama model that supports tool calls,
-# pulled into the local Ollama server. Nothing is sent to a hosted model. The
-# instruct variant answers straight away; plain qwen3:4b reasons first and is
-# several times slower.
-ASSISTANT_MODEL = os.environ.get("AIRQ_MODEL", "qwen3:4b-instruct")
-OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
-APP_PORT = 8090  # the NiceGUI app, airq.app
+# The last day of data by default. A fixed date makes the data, and every figure computed from it,
+# the same on every run. Set AIRQ_END_DATE=yesterday to follow the clock.
+END_DATE = os.getenv("AIRQ_END_DATE", "2026-12-08")
+
+# The seed of the first backfill. Later runs read it back from the tables.
+DEFAULT_SEED = 42
+FORECAST_LEADS = range(1, 8)
+
+# PyIceberg reads the catalog named `odctl` from these variables, and so do Feast's IcebergSource
+# and desflow's Iceberg sink. Airflow's container already sets them.
+for _name, _value in {
+    "TYPE": "rest",
+    "URI": "http://127.0.0.1:8181",
+    "WAREHOUSE": "s3://warehouse/",
+    "S3__ENDPOINT": "http://127.0.0.1:8333",
+    "S3__ACCESS_KEY_ID": "user",
+    "S3__SECRET_ACCESS_KEY": "password",
+    "S3__PATH_STYLE_ACCESS": "true",
+    "S3__REGION": "us-east-1",
+}.items():
+    os.environ.setdefault(f"PYICEBERG_CATALOG__ODCTL__{_name}", _value)
+CATALOG_NAME = "odctl"
+
+# Keep MLflow's hint about a skill and its download progress bars out of every command's output.
+os.environ.setdefault("MLFLOW_DISABLE_AGENT_HINT", "1")
+os.environ.setdefault("MLFLOW_ENABLE_ARTIFACTS_PROGRESS_BAR", "false")
+
+MLFLOW_URI = os.getenv("MLFLOW_TRACKING_URI", "http://127.0.0.1:5004")
+MODEL_NAME = "airq-pm25"
+EXPERIMENT = "airq-pm25"
+ASSISTANT_EXPERIMENT = "airq-assistant"
+
+# The assistant. AIRQ_MODEL is a Pydantic AI model name: `ollama:<model>` for a model on the host's
+# Ollama, or a hosted one such as `anthropic:<model>`.
+ASSISTANT_MODEL = os.getenv("AIRQ_MODEL", "ollama:qwen3:4b-instruct")
+# The judge of the evaluation. It has to return structured output, and the plain `qwen3.5:9b` tag
+# answers a request for it with HTTP 501, so the judge is the `q4_K_M` build of the same model.
+JUDGE_MODEL = os.getenv("AIRQ_JUDGE_MODEL", "ollama:/qwen3.5:9b-q4_K_M")
+# Ollama as the process reaches it. Airflow's container gets the host's address in LLM_BASE_URL.
+OLLAMA_URL = os.getenv("LLM_BASE_URL", "http://127.0.0.1:11434/v1")
+# Evaluation on one local model server: two questions at a time, and longer limits than MLflow's
+# defaults (a 9b judge that waits for the 4b model otherwise times out after 300 seconds).
+os.environ.setdefault("MLFLOW_GENAI_EVAL_MAX_WORKERS", "2")
+os.environ.setdefault("MLFLOW_GENAI_EVAL_LLM_TIMEOUT", "120")
+os.environ.setdefault("MLFLOW_GENAI_EVAL_ASYNC_TIMEOUT", "1200")
+# Traces: a short command ends before an asynchronous export finishes, so export synchronously.
+# Outside Airflow's container each trace also goes to `telemetry` (Tempo) over OTLP/HTTP. MLflow
+# reads these variables when it is imported, so they are set here, before any import of it.
+os.environ.setdefault("MLFLOW_ENABLE_ASYNC_TRACE_LOGGING", "false")
+if "AIRFLOW_HOME" not in os.environ:
+    os.environ.setdefault("MLFLOW_TRACE_ENABLE_OTLP_DUAL_EXPORT", "true")
+    os.environ.setdefault(
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://127.0.0.1:4318/v1/traces"
+    )
+    os.environ.setdefault("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "http/protobuf")
+    os.environ.setdefault("OTEL_SERVICE_NAME", "airq-assistant")
+PROMPT_NAME = "airq-assistant"
+PROMPT_ALIAS = "production"
+DATASET_NAME = "airq-assistant-questions"
+
+FEAST_REGISTRY = os.getenv(
+    "FEAST_REGISTRY", "postgresql+psycopg://user:password@127.0.0.1:5432/feast"
+)
+
+# The Airflow assets that start the next pipeline.
+ASSET_FEATURES = "airq_daily_features"  # a new day of data was loaded
+ASSET_MODELS = "airq_models"  # a model was trained or promoted
+ASSET_FORECASTS = "airq_forecasts"  # new forecasts were written after a model change
+
+# Airflow's API as your machine reaches it. A task inside the container never calls it.
+AIRFLOW_URL = os.getenv("AIRQ_AIRFLOW_URL", "http://127.0.0.1:8085")
+AIRFLOW_USER = "user"
+AIRFLOW_PASSWORD = "password"
+
+# S3 as your machine reaches it, for uploading the DAGs.
+S3_ENDPOINT = os.getenv("AIRQ_S3_ENDPOINT", "http://127.0.0.1:8333")
+S3_ACCESS_KEY = "user"
+S3_SECRET_KEY = "password"
+DAG_BUCKET = "airflow"
+DAG_PREFIX = "dags"

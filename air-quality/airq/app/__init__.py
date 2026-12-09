@@ -1,1 +1,1 @@
-"""The NiceGUI app: Monitoring and Assistant tabs."""
+"""The NiceGUI app, its queries and the assistant."""

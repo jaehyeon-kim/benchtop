@@ -1,336 +1,336 @@
-"""Forecast assistant: a Strands agent that answers questions about the PM2.5 forecast.
+"""The forecast assistant: a Pydantic AI agent with four tools over the forecast tables.
 
-The Assistant tab in `airq.app.ui` chats with it. The model runs locally in Ollama,
-and `AIRQ_MODEL` names it, so no data leaves the machine.
+    python -m airq.app.assistant "What is the forecast for tomorrow?"
+    python -m airq.app.assistant --tags last    # the versions the newest answer recorded
 
-The agent has four tools: `get_forecast`, `compare_forecast`, `get_observed` and
-`get_model_error`.
-They use the same queries as the Monitoring tab, so the answers match the charts.
-
-The tools are written for a small model. They accept days in the user's own words,
-such as "tomorrow" or "saturday", and work out the date in Python. They return a
-few short lines with any comparison already made, so the model only copies numbers.
+The system prompt is the registered prompt `airq-assistant`, loaded from the alias `production`.
+Each answer is traced in MLflow, and each trace records the champion and challenger forecast
+model versions that the answer explains.
 """
 
-import re
-from datetime import date, timedelta
+import argparse
+import logging
+import warnings
+from dataclasses import dataclass
+from datetime import date, datetime
 
-from strands import Agent, tool
-from strands.models.ollama import OllamaModel
+import dateparser
+import mlflow
+import mlflow.pydantic_ai
+from mlflow import MlflowClient
+from mlflow.exceptions import MlflowException
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.models.openai import OpenAIChatModel, OpenAIChatModelSettings
+from pydantic_ai.providers.ollama import OllamaProvider
 
-from airq.app import reports
-from airq.core.config import ASSISTANT_MODEL, CHALLENGER, CHAMPION, OLLAMA_HOST
-from airq.core.days import FORMS, resolve
-from airq.core.days import today as utc_today
+from airq.app import prompts, reports
+from airq.core import config, days
+from airq.stores import model_registry
 
-_PROMPT = """You answer questions about the daily PM2.5 forecast for one simulated
-air quality station. Today is {today} ({weekday}, UTC). PM2.5 is in µg/m³.
+OLLAMA_PREFIX = "ollama:"
 
-- Always call a tool before answering, and give only numbers a tool returned,
-  copied exactly.
-- Pass days to the tools in the user's own words, such as "tomorrow",
-  "3 days ago" or "saturday". Do not work out dates yourself.
-- Give a forecast without naming the model. Mention the champion (the model in
-  use) or the challenger (predicted beside it for comparison) only when the user
-  asks about models, accuracy or a comparison.
-- Answer in one or two full sentences that answer the question directly,
-  naming the day and the value. For a yes or no question, start with yes or no.
-- Answer only what was asked. If a tool says there is no data, say so."""
+
+@dataclass(frozen=True)
+class Reply:
+    """What `Assistant.ask` returns: the answer text and the id of its trace."""
+
+    text: str
+    trace_id: str | None
+
+
+def parse_day(text: str, today: date) -> date | None:
+    """Reads a day the way a user writes it, such as `tomorrow`, `next Saturday` or `1 December`.
+
+    A weekday name means the next one, and `last` or `ago` means the past.
+    """
+    settings = {
+        # dateparser reads a day as local time, so the base has no time zone.
+        "RELATIVE_BASE": datetime(today.year, today.month, today.day),  # noqa: DTZ001
+        "PREFER_DATES_FROM": "future",
+    }
+    parsed = dateparser.parse(text, settings=settings)
+    return parsed.date() if parsed else None
 
 
 def _label(day: date) -> str:
-    """
-    Formats a day for the model, with its weekday.
+    return f"{day:%A} {day.isoformat()}"
+
+
+def _days(texts: list[str], today: date) -> tuple[list[date], list[str]]:
+    """Splits what the user wrote into days that parse and texts that do not."""
+    found, unread = [], []
+    for text in texts:
+        day = parse_day(text, today)
+        if day is None:
+            unread.append(text)
+        else:
+            found.append(day)
+    return found, unread
+
+
+def get_forecast(ctx: RunContext[date], days: list[str]) -> str:
+    """Returns the champion model's forecast PM2.5 in micrograms per cubic metre for each day.
 
     Args:
-        day (date): The day to format.
-
-    Returns:
-        str: The date and its weekday, such as "2026-09-26 (Saturday)".
+        ctx: The run, whose dependency is today's date.
+        days: The days as the user wrote them, such as "tomorrow" or "next Saturday".
     """
-    return f"{day.isoformat()} ({day:%A})"
+    found, unread = _days(days, ctx.deps)
+    lines = [f"Could not read the day {text!r}." for text in unread]
+    made = []
+    for day in found:
+        forecast = reports.champion_forecast(day, ctx.deps)
+        if forecast is None:
+            lines.append(f"{_label(day)}: no forecast has been made for this day.")
+        else:
+            made.append(forecast)
+            lines.append(
+                f"{_label(day)}: forecast {forecast.value:.1f} (champion, model version {forecast.model_version}, {forecast.lead_days} days ahead)."
+            )
+    if len(made) > 1:
+        # A small model picks the lowest or the highest of several values unreliably, so the tool says it.
+        lowest = min(made, key=lambda item: item.value)
+        highest = max(made, key=lambda item: item.value)
+        lines.append(
+            f"Lowest: {_label(lowest.day)} at {lowest.value:.1f}. Highest: {_label(highest.day)} at {highest.value:.1f}."
+        )
+    return "\n".join(lines)
 
 
-def _latest(model: str, today: date):
-    """
-    Returns one model's latest forecast made by `today`.
+def compare_forecast(ctx: RunContext[date], first_day: str, second_day: str) -> str:
+    """Compares the champion's forecast for two days and says which is higher and by how much.
 
     Args:
-        model (str): The alias of the model, "champion" or "challenger".
-        today (date): The date the forecast must have been made by.
-
-    Returns:
-        pd.DataFrame: One row per day predicted. Empty if the model has no forecast.
+        ctx: The run, whose dependency is today's date.
+        first_day: The first day as the user wrote it.
+        second_day: The second day as the user wrote it.
     """
-    rows = reports.forecast(today)
-    return rows[rows["alias"] == model] if not rows.empty else rows
-
-
-def forecast_text(day: str, model: str, today: date) -> str:
-    """
-    Describes the latest forecast of one model, for one day or for all seven days.
-
-    Args:
-        day (str): The day predicted, in the user's words. Empty for all seven days.
-        model (str): The alias of the model, "champion" or "challenger".
-        today (date): The date that phrases such as "tomorrow" count from.
-
-    Returns:
-        str: A heading with the model version and forecast date, then one line per
-            day. If the forecast does not cover `day`, the days it does cover.
-
-    Raises:
-        ValueError: If `day` cannot be read as a day.
-    """
-    rows = _latest(model, today)
-    if rows.empty:
-        return f"No {model} forecast has been made yet."
-    head = f"{model.capitalize()} (model version {rows['model_version'].iloc[0]}), forecast made on {rows['as_of'].iloc[0]}:"  # fmt: skip
-    if day:
-        target = resolve(day, today, forward=True)
-        chosen = rows[rows["day"] == target]
-        if chosen.empty:
-            return f"{head} it covers {_label(rows['day'].min())} to {_label(rows['day'].max())}, not {_label(target)}."  # fmt: skip
-        rows = chosen
-    lines = [f"{_label(r.day)}: {r.pm2_5} µg/m³" for r in rows.itertuples()]
-    return "\n".join([head, *lines])
-
-
-def compare_text(day: str, other: str, model: str, today: date) -> str:
-    """
-    Compares one model's latest forecast for two days, and says which is higher.
-
-    A small model gets such comparisons wrong when it makes them itself, so the
-    answer states the result.
-
-    Args:
-        day (str): The first day, in the user's words.
-        other (str): The day to compare it with, in the same forms.
-        model (str): The alias of the model, "champion" or "challenger".
-        today (date): The date that phrases such as "tomorrow" count from.
-
-    Returns:
-        str: Both values and which day is higher. If the forecast does not cover a
-            day, the days it does cover.
-
-    Raises:
-        ValueError: If `day` or `other` cannot be read as a day.
-    """
-    rows = _latest(model, today)
-    if rows.empty:
-        return f"No {model} forecast has been made yet."
-    first, second = resolve(day, today, forward=True), resolve(other, today, forward=True)  # fmt: skip
-    values = dict(zip(rows["day"], rows["pm2_5"]))
-    missing = [_label(d) for d in (first, second) if d not in values]
-    if missing:
-        return f"The forecast covers {_label(rows['day'].min())} to {_label(rows['day'].max())}, not {' or '.join(missing)}."  # fmt: skip
-    a, b = values[first], values[second]
-    if a == b:
-        result = "They are the same."
-    else:
-        high, low = (first, second) if a > b else (second, first)
-        result = f"{_label(high)} is higher than {_label(low)}, by {round(abs(a - b), 2)} µg/m³."  # fmt: skip
-    return f"{_label(first)}: {a} µg/m³. {_label(second)}: {b} µg/m³. {result}"
-
-
-_NUMBERS = {w: n for n, w in enumerate(["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"], 1)}  # fmt: skip
-
-
-def _last_days(phrase: str) -> int:
-    """
-    Reads how many days a phrase such as "last 7 days" or "past_seven_days" covers.
-
-    Args:
-        phrase (str): The day phrase a tool received.
-
-    Returns:
-        int: The number of days, or 0 if the phrase is not of that form.
-    """
-    words = re.sub(r"[_\s]+", " ", phrase.lower()).strip()
-    match = re.fullmatch(r"(?:the )?(?:last|past) (\w+) days?", words)
-    if not match:
-        return 0
-    return int(match[1]) if match[1].isdigit() else _NUMBERS.get(match[1], 0)
-
-
-def observed_text(day: str, until: str, today: date) -> str:
-    """
-    Describes the measured daily mean PM2.5 for one day or for a range of days.
-
-    A range also gets its highest, lowest and mean values.
-
-    Args:
-        day (str): The day, or the first day of a range, in the user's words.
-            Empty for yesterday.
-        until (str): The last day of a range, in the same forms. Empty for one day.
-        today (date): The date that phrases such as "yesterday" count from.
-
-    Returns:
-        str: One line per measured day, then the summary lines for a range. If
-            nothing was measured, the last day that has a reading.
-
-    Raises:
-        ValueError: If `day` or `until` cannot be read as a day.
-    """
-    if n := _last_days(day):  # "last 7 days": the seven days up to yesterday
-        start, end = today - timedelta(days=n), today - timedelta(days=1)
-    else:
-        start = resolve(day or "yesterday", today)
-        end = resolve(until, today) if until else start
-    start, end = min(start, end), max(start, end)
-    rows = reports.observed(start, end)
-    if rows.empty:
-        last = reports.last_measured_day()
-        if last is None:
-            return "No readings have been measured yet."
-        days = _label(start) if start == end else f"{_label(start)} to {_label(end)}"
-        return f"No reading for {days}. Readings run to {_label(last)}."
-    lines = [f"{_label(r.day)}: {r.pm2_5} µg/m³" for r in rows.itertuples()]
-    if len(rows) > 1:
-        high = rows.loc[rows["pm2_5"].idxmax()]
-        low = rows.loc[rows["pm2_5"].idxmin()]
-        lines += [
-            f"Highest: {high.pm2_5} µg/m³ on {_label(high.day)}.",
-            f"Lowest: {low.pm2_5} µg/m³ on {_label(low.day)}.",
-            f"Mean: {round(float(rows['pm2_5'].mean()), 2)} µg/m³.",
-        ]
-    return "\n".join(["Measured daily mean PM2.5:", *lines])
-
-
-def model_error_text(days: int) -> str:
-    """
-    Describes the error of the champion and the challenger for each lead.
-
-    Args:
-        days (int): How many recent measured days to score.
-
-    Returns:
-        str: One line per lead with both mean absolute errors and the lower one,
-            and a closing line when one model is lower at every lead.
-    """
-    table = reports.error_by_lead(days)
-    if table.empty:
-        return "No predictions have been scored yet."
-    lines = [
-        f"{r.lead_days} day(s) ahead: champion {r.champion_mae}, "
-        f"challenger {r.challenger_mae}, lower error: {r.lower_error}"
-        for r in table.itertuples()
-    ]
-    lower = set(table["lower_error"])
-    if len(lower) == 1:
-        lines.append(f"The {lower.pop()} has the lower error at every lead.")
-    return "\n".join([f"Mean absolute error in µg/m³ over the last {days} measured days:", *lines])  # fmt: skip
-
-
-def _safely(make) -> str:
-    """
-    Runs a text function and turns an unreadable day into a message for the model.
-
-    Args:
-        make (Callable[[], str]): The function that builds the tool's answer.
-
-    Returns:
-        str: The answer, or a message that lists the day forms the tools accept.
-    """
-    try:
-        return make()
-    except ValueError:
-        return f"Could not read the day. Use {FORMS}."
-
-
-@tool
-def get_forecast(day: str = "", model: str = CHAMPION) -> str:
-    """
-    Gets the latest PM2.5 forecast, for one day or for all seven days ahead.
-
-    Args:
-        day (str): The day to forecast, in the user's words, such as "tomorrow",
-            "in 3 days", "saturday" or YYYY-MM-DD. Leave empty for all seven days.
-        model (str): "champion" for the model in use (the default), or "challenger".
-    """
-    model = model if model in (CHAMPION, CHALLENGER) else CHAMPION
-    return _safely(lambda: forecast_text(day, model, utc_today()))
-
-
-@tool
-def compare_forecast(day: str, other: str, model: str = CHAMPION) -> str:
-    """
-    Compares the latest PM2.5 forecast for two days, and says which day is higher.
-
-    Use it for any question that compares two days, such as "will Saturday be higher
-    than tomorrow?".
-
-    Args:
-        day (str): The first day, in the user's words, such as "saturday" or
-            "tomorrow".
-        other (str): The day to compare it with, in the same forms.
-        model (str): "champion" for the model in use (the default), or "challenger".
-    """
-    model = model if model in (CHAMPION, CHALLENGER) else CHAMPION
-    return _safely(lambda: compare_text(day, other, model, utc_today()))
-
-
-@tool
-def get_observed(day: str = "", until: str = "") -> str:
-    """
-    Gets the measured daily mean PM2.5 for one day or for a range of days.
-
-    A range also gets its highest, lowest and mean values.
-
-    Args:
-        day (str): The day, or the first day of a range, in the user's words, such
-            as "yesterday", "last monday" or YYYY-MM-DD. For a recent range, pass
-            it as "last 7 days" and leave `until` empty.
-        until (str): The last day of a range, in the same forms. Leave empty for
-            one day.
-    """
-    return _safely(lambda: observed_text(day, until, utc_today()))
-
-
-@tool
-def get_model_error(days: int = 30) -> str:
-    """
-    Gets how accurate the champion and the challenger have been.
-
-    The error is the mean absolute error for each number of days ahead, with the
-    model that has the lower error named.
-
-    Args:
-        days (int): How many recent measured days to score. The default is 30.
-    """
-    return model_error_text(days)
-
-
-def _model(model_id: str = ASSISTANT_MODEL) -> OllamaModel:
-    """
-    Connects to a model served by the local Ollama server.
-
-    Args:
-        model_id (str): The Ollama model name. Defaults to `AIRQ_MODEL`.
-
-    Returns:
-        OllamaModel: The model for a Strands agent.
-    """
-    return OllamaModel(host=OLLAMA_HOST, model_id=model_id)
-
-
-def build(**kwargs) -> Agent:
-    """
-    Builds a new agent with its own conversation.
-
-    The system prompt names today's date and weekday in UTC, so the model can say
-    which day an answer is about.
-
-    Args:
-        **kwargs: Passed on to `Agent`, such as `callback_handler`.
-
-    Returns:
-        Agent: The agent, with the four tools.
-    """
-    today = utc_today()
-    return Agent(
-        model=_model(),
-        tools=[get_forecast, compare_forecast, get_observed, get_model_error],
-        system_prompt=_PROMPT.format(today=today, weekday=f"{today:%A}"),
-        **kwargs,
+    found, unread = _days([first_day, second_day], ctx.deps)
+    if unread or len(found) != 2:
+        return f"Could not read the days {unread or [first_day, second_day]!r}."
+    first, second = (reports.champion_forecast(day, ctx.deps) for day in found)
+    if first is None or second is None:
+        return "No forecast has been made for one of the days."
+    higher, lower = (first, second) if first.value >= second.value else (second, first)
+    return (
+        f"{_label(first.day)}: {first.value:.1f}. {_label(second.day)}: {second.value:.1f}. "
+        f"{_label(higher.day)} is higher by {higher.value - lower.value:.1f}."
     )
+
+
+def get_observed(ctx: RunContext[date], days: list[str]) -> str:
+    """Returns the measured mean PM2.5 in micrograms per cubic metre for days that have ended.
+
+    Args:
+        ctx: The run, whose dependency is today's date.
+        days: The days as the user wrote them, such as "yesterday" or "1 December".
+    """
+    found, unread = _days(days, ctx.deps)
+    lines = [f"Could not read the day {text!r}." for text in unread]
+    for day in found:
+        value = reports.observed(day, ctx.deps)
+        lines.append(
+            f"{_label(day)}: measured {value:.1f}."
+            if value is not None
+            else f"{_label(day)}: no measurement for this day."
+        )
+    return "\n".join(lines)
+
+
+def get_model_error(ctx: RunContext[date], last_days: int = 30) -> str:
+    """Returns the mean absolute error of the champion and the challenger over the last days.
+
+    Args:
+        ctx: The run, whose dependency is today's date.
+        last_days: How many days before today to score.
+    """
+    errors = reports.model_error(ctx.deps, last_days)
+    if not errors:
+        return "No forecast has been scored yet."
+    lines = [
+        f"{role} (model version {version}): mean absolute error {error:.2f} over the last {last_days} days."
+        for role, (version, error) in errors.items()
+    ]
+    if len(errors) == 2:
+        better = min(errors, key=lambda role: errors[role][1])
+        lines.append(f"The {better} has been more accurate.")
+    return "\n".join(lines)
+
+
+def build_model(name: str) -> OpenAIChatModel | str:
+    """Returns the Pydantic AI model for a name: an Ollama model on the host, or a hosted one by its name."""
+    if name.startswith(OLLAMA_PREFIX):
+        return OpenAIChatModel(
+            name.removeprefix(OLLAMA_PREFIX),
+            provider=OllamaProvider(base_url=config.OLLAMA_URL),
+        )
+    return name
+
+
+def build_agent(model_name: str, instructions: str) -> Agent:
+    """Builds the agent: four tools and the registered prompt as instructions."""
+    # Bounded output and time: a model that loops must fail the question, not stop the evaluation.
+    settings = OpenAIChatModelSettings(temperature=0, max_tokens=600, timeout=120)
+    if model_name.startswith(OLLAMA_PREFIX):
+        # Ollama models that think are told not to: the answers are short lookups.
+        settings["openai_reasoning_effort"] = "none"
+    return Agent(
+        build_model(model_name),
+        deps_type=date,
+        instructions=instructions,
+        tools=[get_forecast, compare_forecast, get_observed, get_model_error],
+        model_settings=settings,
+    )
+
+
+def setup() -> None:
+    """Points MLflow at the stack, traces every agent run, and sends traces to `telemetry` as well.
+
+    The dual export sends one trace to MLflow and to Tempo, over OTLP/HTTP. Inside Airflow's
+    container the traces go to MLflow only.
+    """
+    # MLflow 3.18's Pydantic AI autolog still calls `usage()`, which Pydantic AI 2 made a property.
+    warnings.filterwarnings("ignore", message=".*`usage` is a property.*")
+    # Its autolog warns on every run that MCP tools are not traced; the assistant has no MCP tools.
+    logging.getLogger("mlflow.pydantic_ai.autolog_v2").setLevel(logging.ERROR)
+    mlflow.set_tracking_uri(config.MLFLOW_URI)
+    mlflow.set_experiment(config.ASSISTANT_EXPERIMENT)
+    mlflow.pydantic_ai.autolog()
+
+
+class Assistant:
+    """One app version: a prompt version on one model."""
+
+    def __init__(
+        self,
+        model_name: str = config.ASSISTANT_MODEL,
+        alias: str | None = None,
+        prompt_version: int | None = None,
+    ):
+        """Loads the prompt, either the version given or the one an alias points at (`production` by default)."""
+        uri = (
+            f"prompts:/{config.PROMPT_NAME}/{prompt_version}"
+            if prompt_version
+            else None
+        )
+        self.prompt = (
+            mlflow.genai.load_prompt(uri)
+            if uri
+            else prompts.load(alias or config.PROMPT_ALIAS)
+        )
+        self.model_name = model_name
+        self.session_id: str | None = None
+        self.trace_tags: dict[str, str] = {}
+        self.app_name = f"airq-assistant-v{self.prompt.version}"
+
+    def _record_versions(self) -> None:
+        """Records the forecast versions and the prompt version on the app version and on the current trace."""
+        roles = model_registry.versions()
+        tags = {
+            "airq.champion_version": str(roles.get("champion", "")),
+            "airq.challenger_version": str(roles.get("challenger", "")),
+            "airq.prompt_version": str(self.prompt.version),
+            "airq.model": self.model_name,
+        }
+        active = mlflow.set_active_model(name=self.app_name)
+        mlflow.set_logged_model_tags(active.model_id, tags)
+        self.trace_tags = tags
+
+    def ask(self, question: str, today: date | None = None) -> Reply:
+        """Answers one question as of `today`, which is the date in the prompt and the agent's dependency.
+
+        The trace gets its tags after it ends, through the client, because with the OTLP dual export
+        `mlflow.update_current_trace` finds no active trace.
+
+        Args:
+            question: What the user asked.
+            today: The date to answer as of, the project's today by default (the day after its last
+                measured day). An evaluation record fixes it.
+
+        Returns:
+            The answer text and the trace id.
+        """
+        # The session id is trace metadata, which MLflow's session search reads. It is set for the
+        # trace that the call creates, because metadata cannot change after a trace ends.
+        with mlflow.tracing.context(session_id=self.session_id):
+            text = self._answer(question, today or days.today())
+        trace_id = mlflow.get_last_active_trace_id(thread_local=True)
+        if trace_id:
+            client = MlflowClient()
+            for key, value in self.trace_tags.items():
+                client.set_trace_tag(trace_id, key, value)
+        return Reply(text, trace_id)
+
+    @mlflow.trace(name="airq_assistant")
+    def _answer(self, question: str, today: date) -> str:
+        """Runs the agent inside the trace and returns its answer, or the error when it fails."""
+        self._record_versions()
+        # Loading the prompt inside the trace links this version to the trace.
+        prompt = mlflow.genai.load_prompt(
+            f"prompts:/{config.PROMPT_NAME}/{self.prompt.version}"
+        )
+        instructions = prompt.format(today=today.isoformat(), weekday=f"{today:%A}")
+        agent = build_agent(self.model_name, instructions)
+        try:
+            return str(agent.run_sync(question, deps=today).output)
+        except Exception as error:  # noqa: BLE001  the user gets the failure as the answer
+            return f"The assistant failed: {error}"
+
+
+def last_trace_id() -> str:
+    """Returns the id of the newest answer asked outside an evaluation.
+
+    Raises:
+        LookupError: When no question has been asked.
+    """
+    experiment = mlflow.get_experiment_by_name(config.ASSISTANT_EXPERIMENT)
+    if experiment is not None:
+        for trace in mlflow.search_traces(
+            locations=[experiment.experiment_id],
+            order_by=["timestamp DESC"],
+            max_results=50,
+            return_type="list",
+        ):
+            # An evaluation's traces carry the run they belong to.
+            if "mlflow.sourceRun" not in trace.info.request_metadata:
+                return trace.info.trace_id
+    raise LookupError("no question has been asked yet")
+
+
+def resolve(trace_id: str) -> str:
+    """Returns the trace id, or the newest answer's id when it is `last`."""
+    return last_trace_id() if trace_id == "last" else trace_id
+
+
+def main() -> None:
+    """Asks one question from the command line, or prints a trace's tags."""
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("question", nargs="?")
+    parser.add_argument(
+        "--today", type=date.fromisoformat, help="answer as of this date, YYYY-MM-DD"
+    )
+    parser.add_argument(
+        "--tags",
+        metavar="TRACE_ID",
+        help="print a trace's airq tags; `last` is the newest answer",
+    )
+    args = parser.parse_args()
+    setup()
+    if args.tags:
+        tags = mlflow.get_trace(resolve(args.tags)).info.tags
+        print({k: v for k, v in sorted(tags.items()) if k.startswith("airq.")})
+        return
+    if not args.question:
+        parser.error("give a question, or --tags")
+    try:
+        reply = Assistant().ask(args.question, args.today)
+    except MlflowException as error:
+        raise SystemExit(str(error)) from error
+    print(reply.text)
+    print(f"trace {reply.trace_id}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,3 +1,5 @@
-# Set the service address defaults before any module imports PyIceberg or MLflow,
-# which read their environment variables when first imported or first used.
-import airq.core.config  # noqa: F401
+"""Air quality forecasting on odctl: simulated data, Feast, MLflow, Airflow and an assistant."""
+
+# PyIceberg reads its environment variables when it is first imported, so the settings that
+# define them must load before any module of this package imports PyIceberg.
+from airq.core import config as config

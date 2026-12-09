@@ -1,1 +1,1 @@
-"""Feature pipeline: the desflow blueprint that writes the feature tables, and its loader for the backfill and the daily run."""
+"""The feature pipeline: a desflow simulation that writes the four Iceberg tables."""

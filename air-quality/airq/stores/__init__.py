@@ -1,1 +1,1 @@
-"""The systems the pipelines read and write, and the clean-up that empties them."""
+"""Connections to the stack's services: Iceberg, S3, Feast, the MLflow registry and Airflow."""

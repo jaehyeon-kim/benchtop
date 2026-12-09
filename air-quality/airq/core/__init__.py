@@ -1,1 +1,1 @@
-"""What every component shares: the settings, the data models and the day phrases."""
+"""Settings, row models and the simulated world that every other package shares."""

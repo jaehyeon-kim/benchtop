@@ -1,148 +1,114 @@
-"""Decides which model versions are in use, through two MLflow aliases.
+"""The registered model's aliases: which version is the champion and which is the challenger.
 
-`champion` is the version the forecast comes from, and `challenger` is a version
-predicted beside it for comparison. Training gives each new version its alias, inference
-predicts with both, and promotion swaps them.
-
-Run: python -m airq.stores.model_registry promote
+python -m airq.stores.model_registry show      # print the champion and the challenger
+python -m airq.stores.model_registry promote   # swap them and start the inference and evaluation
 """
 
 import argparse
-import logging
+import warnings
+from dataclasses import dataclass
 
 import mlflow
-from mlflow.entities.model_registry import ModelVersion
-from mlflow.exceptions import MlflowException
+from mlflow import MlflowClient
 
-from airq.core.config import CHALLENGER, CHAMPION, EXPERIMENT, MODEL_NAME
-from airq.stores import s3 as s3_store
+from airq.core import config
+from airq.stores import airflow
 
-# __name__ is "__main__" under -m
-logger = logging.getLogger("airq.stores.model_registry")
-
-_MLFLOW_BUCKET = "mlflow"
+ROLES = ("champion", "challenger")
+FEATURE_SET_TAG = "feature_set"
 
 
-def _version(alias: str, client=None) -> ModelVersion | None:
-    """
-    Returns the model version an alias points at.
+@dataclass(frozen=True)
+class Served:
+    """A model version that inference serves, with the role it has now and the features it reads."""
 
-    Args:
-        alias (str): `champion` or `challenger`.
-        client (MlflowClient, optional): The MLflow client. A new one is made if None.
-
-    Returns:
-        ModelVersion | None: The version, or None when the alias is not set.
-    """
-    try:
-        return (client or mlflow.MlflowClient()).get_model_version_by_alias(
-            MODEL_NAME, alias
-        )
-    except MlflowException:
-        return None
+    role: str
+    version: int
+    features: tuple[str, ...]
 
 
-def served() -> list[tuple[str, ModelVersion]]:
-    """
-    Returns the versions inference predicts with: the champion, then the challenger.
-
-    Returns:
-        list[tuple[str, ModelVersion]]: Each alias that is set, with its MLflow model
-            version. Empty before any training.
-    """
-    pairs = [(alias, _version(alias)) for alias in (CHAMPION, CHALLENGER)]
-    return [(alias, v) for alias, v in pairs if v is not None]
+def client() -> MlflowClient:
+    """Returns an MLflow client for the stack's tracking server and registry."""
+    mlflow.set_tracking_uri(config.MLFLOW_URI)
+    return MlflowClient(config.MLFLOW_URI, config.MLFLOW_URI)
 
 
-def role(feature_set: str) -> str:
-    """
-    Decides which alias a newly trained version of a feature set gets.
-
-    The first version becomes the champion. After that, a new version of the champion's
-    feature set becomes the new champion, and the other feature set is the challenger.
-
-    Args:
-        feature_set (str): `v1` or `v2`.
-
-    Returns:
-        str: `champion` or `challenger`.
-    """
-    champion = _version(CHAMPION)
-    if champion is None or champion.tags["feature_set"] == feature_set:
-        return CHAMPION
-    return CHALLENGER
+def versions() -> dict[str, int]:
+    """Returns the version number of each role that has one."""
+    found: dict[str, int] = {}
+    registry = client()
+    for role in ROLES:
+        try:
+            found[role] = int(
+                registry.get_model_version_by_alias(config.MODEL_NAME, role).version
+            )
+        except mlflow.exceptions.MlflowException:
+            continue
+    return found
 
 
-def promote(client=None) -> tuple[str, str]:
-    """
-    Swaps the champion and challenger aliases.
+def served() -> list[Served]:
+    """Returns every version that has a role, with the features it was trained on."""
+    registry = client()
+    result = []
+    for role, version in versions().items():
+        tags = registry.get_model_version(config.MODEL_NAME, str(version)).tags
+        result.append(Served(role, version, tuple(tags[FEATURE_SET_TAG].split(","))))
+    return result
+
+
+def set_alias(role: str, version: int) -> None:
+    """Points a role at a model version."""
+    client().set_registered_model_alias(config.MODEL_NAME, role, str(version))
+
+
+def promote(announce: bool = True) -> dict[str, int]:
+    """Swaps the champion and the challenger, and posts an `airq_models` asset event.
+
+    The event starts the inference for the new champion. An alias moved any other way, such as in
+    MLflow's UI, starts nothing.
 
     Args:
-        client (MlflowClient, optional): The MLflow client. A new one is made if None.
+        announce: Whether to post the asset event.
 
     Returns:
-        tuple[str, str]: The new champion's version and the new challenger's version.
+        The version number of each role after the swap.
 
     Raises:
-        SystemExit: If there is no challenger.
+        LookupError: When there is no challenger to promote.
+
+    Warns:
+        UserWarning: When the event was not posted, because Airflow did not answer or no uploaded
+            DAG declares the asset. The aliases are swapped and no inference runs.
     """
-    client = client or mlflow.MlflowClient()
-    champion, challenger = _version(CHAMPION, client), _version(CHALLENGER, client)
-    if champion is None or challenger is None:
-        raise SystemExit("There is no challenger to promote: train v2 first.")
-    client.set_registered_model_alias(MODEL_NAME, CHAMPION, challenger.version)
-    client.set_registered_model_alias(MODEL_NAME, CHALLENGER, champion.version)
-    return challenger.version, champion.version
+    now = versions()
+    if "challenger" not in now or "champion" not in now:
+        raise LookupError(
+            "promote needs both a champion and a challenger: train v1 and v2 first"
+        )
+    set_alias("champion", now["challenger"])
+    set_alias("challenger", now["champion"])
+    if announce and not airflow.update_asset(
+        config.ASSET_MODELS,
+        f"promote: champion is now version {now['challenger']}",
+    ):
+        warnings.warn(
+            "The aliases are swapped, but no inference will run: Airflow did not answer, or no "
+            f"uploaded DAG declares the asset {config.ASSET_MODELS}",
+            stacklevel=2,
+        )
+    return versions()
 
 
-def delete_experiment(s3) -> None:
-    """
-    Deletes the registered model, the experiment's runs and logged models, and its files.
-
-    The experiment itself stays, empty, because MLflow does not let a deleted
-    experiment's name be used again.
-
-    Args:
-        s3 (boto3.resources.base.ServiceResource): The S3 resource.
-    """
-    client = mlflow.MlflowClient()
-    try:
-        client.delete_registered_model(MODEL_NAME)
-        logger.info("MLflow: deleted the registered model %s", MODEL_NAME)
-    except MlflowException:
-        pass  # not registered
-    experiment = client.get_experiment_by_name(EXPERIMENT)
-    if experiment is None:
-        return
-    ids = [experiment.experiment_id]
-    for model in mlflow.search_logged_models(ids, output_format="list"):
-        client.delete_logged_model(model.model_id)
-    runs = mlflow.search_runs(ids, output_format="list")
-    for run in runs:
-        client.delete_run(run.info.run_id)
-    prefix = f"{experiment.experiment_id}/"
-    removed = s3_store.delete_prefix(s3, _MLFLOW_BUCKET, prefix)
-    logger.info(
-        "MLflow: deleted %d runs of %s and %d files from s3://%s/%s",
-        len(runs),
-        EXPERIMENT,
-        removed,
-        _MLFLOW_BUCKET,
-        prefix,
+def main() -> None:
+    """Parses the command line and runs `show` or `promote`."""
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
+    parser.add_argument("command", choices=["show", "promote"])
+    args = parser.parse_args()
+    print(promote() if args.command == "promote" else versions())
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
-    parser = argparse.ArgumentParser(description="Manages the model aliases.")
-    parser.add_argument("command", choices=["promote"])
-    parser.parse_args()
-    new_champion, new_challenger = promote()
-    logger.info(
-        "%s version %s is now @%s, and version %s is @%s",
-        MODEL_NAME,
-        new_champion,
-        CHAMPION,
-        new_challenger,
-        CHALLENGER,
-    )
+    main()

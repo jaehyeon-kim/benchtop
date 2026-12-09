@@ -1,1 +1,1 @@
-"""Training pipeline and the feature sweep."""
+"""The training pipeline: the feature sweep and the model training."""

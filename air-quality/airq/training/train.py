@@ -1,254 +1,209 @@
-"""Trains one model version, v1 or v2, on Feast features and registers it in MLflow.
+"""Trains one version of the PM2.5 model and registers it in MLflow.
 
-The labels come from `daily_air_quality`. `pm2_5` is the target. `pm2_5_lag1`, the
-previous day's mean, is the baseline's prediction. v1 uses Feast's `weather_v1` view,
-the forecast for each day issued the day before. v2 adds the weekend flag from the
-`calendar_v2` view.
-
-The days are split in time order: the earlier 80% train the model and the last 20% test
-it. The model and the baseline are scored on the same test days.
-
-Each version is registered under `airq_pm25`, with the alias `airq.stores.model_registry`
-gives it. The run also logs a feature importance plot.
-
-Feast does not pin Iceberg snapshots. So the run reads each table's snapshot id before
-and after reading the data, and stops if they differ. It then tags the snapshots it
-read, so that snapshot expiry keeps them.
-
-Run: python -m airq.training.train --version v1   (or v2)
+python -m airq.training.train --version v1   # weather only, becomes the champion
+python -m airq.training.train --version v2   # weather and the weekend flag, becomes the challenger
+python -m airq.training.train --show v2      # the scores of the latest v2 run, trained in Airflow
 """
 
 import argparse
 import logging
+from dataclasses import dataclass
 
 import matplotlib
+
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import mlflow
+import mlflow.xgboost
+import numpy as np
 import pandas as pd
 from mlflow.models import infer_signature
 from sklearn.metrics import mean_absolute_error, r2_score, root_mean_squared_error
 from sklearn.model_selection import train_test_split
-from xgboost import XGBRegressor, plot_importance
+from xgboost import XGBRegressor
 
-from airq.core.config import EXPERIMENT, MODEL_NAME, TABLES
-from airq.core.models import DailyAirQuality, DailyWeather
-from airq.stores.feature_store import FEATURE_SETS, store
-from airq.stores.iceberg import catalog
-from airq.stores.model_registry import role
+from airq.core import config
+from airq.stores import iceberg, model_registry
+from airq.training import dataset
 
-matplotlib.use("Agg")  # plots go to files only, so training needs no display
+logger = logging.getLogger(__name__)
 
-logger = logging.getLogger(
-    "airq.training.train"
-)  # __name__ is "__main__" under python -m
-
-_TEST_FRACTION = 0.2
+TEST_SHARE = 0.2
+ROLE_OF_VERSION = {"v1": "champion", "v2": "challenger"}
 
 
-def scores(actual, predicted) -> dict[str, float]:
-    """
-    Scores predictions against the measured values.
+@dataclass(frozen=True)
+class Trained:
+    """The result of one training run."""
 
-    Args:
-        actual (array-like): The measured PM2.5.
-        predicted (array-like): The predicted PM2.5.
+    run_id: str
+    model_version: int
+    role: str
+    scores: dict[str, float]
 
-    Returns:
-        dict[str, float]: The mean absolute error (`mae`), the root mean squared error
-            (`rmse`) and R² (`r2`).
-    """
+
+def scores(
+    measured: pd.Series, predicted: pd.Series | list[float], prefix: str = ""
+) -> dict[str, float]:
+    """Returns the mean absolute error, the root mean squared error and R squared of a prediction."""
     return {
-        "mae": float(mean_absolute_error(actual, predicted)),
-        "rmse": float(root_mean_squared_error(actual, predicted)),
-        "r2": float(r2_score(actual, predicted)),
+        f"{prefix}mae": float(mean_absolute_error(measured, predicted)),
+        f"{prefix}rmse": float(root_mean_squared_error(measured, predicted)),
+        f"{prefix}r2": float(r2_score(measured, predicted)),
     }
 
 
-def training_frame(
-    features: list[str],
-    columns: list[str],
-    extra_labels: tuple[str, ...] = (),
-    lead: int = 1,
-) -> pd.DataFrame:
-    """
-    Builds the training frame: one row per day, with its label, baseline and features.
-
-    It reads the labels from `daily_air_quality` and asks Feast for the features at
-    `lead`. Rows with a missing feature are dropped: at lead N, the first N-1 days have
-    no forecast, because none was issued before the backfill's first day. The feature
-    columns are converted to floats.
-
-    Args:
-        features (list[str]): The Feast feature references, such as
-            `weather_v1:temperature_2m`.
-        columns (list[str]): The feature column names the model uses.
-        extra_labels (tuple[str, ...]): Other `daily_air_quality` columns to keep, such
-            as `is_weekend`.
-        lead (int): How many days before each day its forecast was issued. Training uses
-            1.
-
-    Returns:
-        pd.DataFrame: One row per day with `pm2_5`, `pm2_5_lag1`, the extra labels and
-            the features.
-    """
-    labels = catalog().load_table(TABLES[DailyAirQuality]).scan().to_pandas()
-    days = pd.to_datetime(labels["day"], utc=True)
-    entities = pd.DataFrame(
-        {
-            "location_id": labels["location_id"],
-            "lead_days": lead,
-            "event_timestamp": days,
-            "day": days,  # the calendar view's request field
-            "pm2_5": labels["pm2_5"],
-            "pm2_5_lag1": labels["pm2_5_lag1"],
-            **{name: labels[name] for name in extra_labels},
-        }
-    )
-    frame = (
-        store().get_historical_features(entity_df=entities, features=features).to_df()
-    )
-    # Days with no forecast at this lead. Features are floats, so the model's input
-    # schema accepts integer and float columns alike.
-    frame = frame.dropna(subset=columns)
-    return frame.astype({column: "float64" for column in columns})
+def importance_chart(model: XGBRegressor, columns: tuple[str, ...]) -> plt.Figure:
+    """Draws the model's feature importances as a bar chart in the project's chart style."""
+    with (
+        plt.xkcd(scale=0.5, length=100, randomness=2),
+        plt.rc_context({"font.family": "Comic Sans MS"}),
+    ):
+        figure, axes = plt.subplots(figsize=(6, 3 + 0.3 * len(columns)))
+        axes.barh(
+            list(columns),
+            model.feature_importances_,
+            color="#dae8fc",
+            edgecolor="#6c8ebf",
+            hatch="//",
+        )
+        axes.set_xlabel("Importance")
+        axes.set_title("What the model relies on", fontweight="bold")
+        figure.tight_layout()
+    return figure
 
 
-def fit_and_score(frame: pd.DataFrame, columns: list[str]):
-    """
-    Fits a model on the earlier days, and scores it and the baseline on the last days.
+def tag_snapshots(snapshots: dataset.Snapshots, run_id: str) -> None:
+    """Tags the Iceberg snapshots the run read, so that snapshot expiry keeps them."""
+    for name, snapshot in snapshots.after.items():
+        if snapshot is not None:
+            iceberg.load(name).manage_snapshots().create_tag(
+                snapshot, f"airq-train-{run_id[:8]}"
+            ).commit()
 
-    The rows are sorted by day and split without shuffling, so the last 20% of the days
-    are the test days.
 
-    Args:
-        frame (pd.DataFrame): The training frame from `training_frame`.
-        columns (list[str]): The feature columns the model uses.
+def fit_and_score(
+    frame: pd.DataFrame, columns: tuple[str, ...]
+) -> tuple[XGBRegressor, pd.DataFrame, pd.DataFrame, np.ndarray, dict[str, float]]:
+    """Fits the model on the first 80% of the days and scores it on the last 20%, with the baseline.
+
+    The split keeps the days in order, so the model never trains on a day after one it is tested on.
 
     Returns:
-        tuple: The model, its training rows, its test rows, and the scores of the model
-            and of the baseline (`baseline_mae` and so on).
+        The model, the training days, the test days, the test predictions and the scores of the
+        model and of the baseline (yesterday's PM2.5, prefixed `baseline_`).
     """
-    train_set, test_set = train_test_split(
-        frame.sort_values("event_timestamp"), test_size=_TEST_FRACTION, shuffle=False
-    )
-    model = XGBRegressor().fit(train_set[columns], train_set["pm2_5"])
-    metrics = {
-        **scores(test_set["pm2_5"], model.predict(test_set[columns])),
-        **{f"baseline_{k}": v for k, v in scores(test_set["pm2_5"], test_set["pm2_5_lag1"]).items()},
-    }  # fmt: skip
-    return model, train_set, test_set, metrics
-
-
-def _current_snapshots() -> dict[str, int]:
-    """
-    Reads the current snapshot id of each daily table.
-
-    Returns:
-        dict[str, int]: The snapshot id of `daily_weather` and of `daily_air_quality`,
-            by table identifier.
-    """
-    return {
-        TABLES[model]: catalog()
-        .load_table(TABLES[model])
-        .current_snapshot()
-        .snapshot_id
-        for model in (DailyWeather, DailyAirQuality)
+    train_set, test_set = train_test_split(frame, test_size=TEST_SHARE, shuffle=False)
+    model = XGBRegressor()
+    model.fit(train_set[list(columns)], train_set["pm2_5"])
+    predicted = model.predict(test_set[list(columns)])
+    result = {
+        **scores(test_set["pm2_5"], predicted),
+        **scores(test_set["pm2_5"], test_set["pm2_5_lag1"], prefix="baseline_"),
     }
+    return model, train_set, test_set, predicted, result
 
 
-def _tag_snapshots(run_id: str, snapshots: dict[str, int]) -> dict[str, str]:
-    """
-    Tags the snapshots that training read, so that snapshot expiry keeps them.
-
-    Each snapshot gets the tag `mlflow-<run_id>`.
+def train(version: str) -> Trained:
+    """Trains a version, logs it to MLflow and gives it its alias.
 
     Args:
-        run_id (str): The MLflow run that read the snapshots.
-        snapshots (dict[str, int]): The snapshot id of each table, by table identifier.
+        version: `v1` (weather) or `v2` (weather and the weekend flag).
 
     Returns:
-        dict[str, str]: MLflow tags that record each table's snapshot id and tag name.
-    """
-    logged, tag = {}, f"mlflow-{run_id}"
-    for identifier, snapshot_id in snapshots.items():
-        catalog().load_table(identifier).manage_snapshots().create_tag(
-            snapshot_id, tag
-        ).commit()
-        name = identifier.split(".")[-1]
-        logged[f"{name}_snapshot_id"] = str(snapshot_id)
-        logged[f"{name}_tag"] = tag
-    return logged
-
-
-def train(name: str) -> str:
-    """
-    Trains, scores and registers one feature set, in one MLflow run named after it.
-
-    The run logs the parameters, the scores of the model and the baseline, the snapshot
-    tags, a feature importance plot and the model. The new version gets a `feature_set`
-    tag and the alias `model_registry.role` gives it.
-
-    Args:
-        name (str): The feature set, `v1` or `v2`.
-
-    Returns:
-        str: The new model version.
+        The run id, the registered model version number, its alias and its test scores.
 
     Raises:
-        SystemExit: If a table changed while training read it.
+        KeyError: When `version` is not a known feature set.
     """
-    before = _current_snapshots()
-    frame = training_frame(*FEATURE_SETS[name])
-    if _current_snapshots() != before:
-        raise SystemExit("A table changed while training read it: run training again.")
-    columns = FEATURE_SETS[name][1]
-    model, train_set, test_set, metrics = fit_and_score(frame, columns)
-    mlflow.set_experiment(EXPERIMENT)
-    with mlflow.start_run(run_name=name) as run:
-        mlflow.set_tags(_tag_snapshots(run.info.run_id, before))
+    views, columns = dataset.FEATURE_SETS[version]
+    frame, snapshots = dataset.training_frame(version)
+    model, train_set, test_set, predicted, result = fit_and_score(frame, columns)
+    mlflow.set_tracking_uri(config.MLFLOW_URI)
+    mlflow.set_experiment(config.EXPERIMENT)
+    with mlflow.start_run(run_name=f"xgboost-{version}") as run:
         mlflow.log_params(
             {
-                "feature_set": name,
+                "version": version,
+                "feature_set": ",".join(views),
                 "features": ",".join(columns),
                 "train_days": len(train_set),
                 "test_days": len(test_set),
-                "test_start": str(test_set["event_timestamp"].min().date()),
+                "test_first_day": str(test_set["day"].min().date()),
+                "snapshots_before": snapshots.before,
+                "snapshots_after": snapshots.after,
             }
         )
-        mlflow.log_metrics(metrics)
-        figure = plot_importance(model).figure
-        figure.tight_layout()
-        mlflow.log_figure(figure, "feature_importance.png")
-        plt.close(figure)
+        mlflow.log_metrics(result)
+        mlflow.log_figure(importance_chart(model, columns), "feature_importance.png")
         info = mlflow.xgboost.log_model(
             model,
             name="model",
-            signature=infer_signature(
-                train_set[columns], model.predict(train_set[columns])
-            ),
-            input_example=train_set[columns].head(3),
-            registered_model_name=MODEL_NAME,
+            signature=infer_signature(test_set[list(columns)], predicted),
+            registered_model_name=config.MODEL_NAME,
         )
-    version, alias = str(info.registered_model_version), role(name)
-    client = mlflow.MlflowClient()
-    client.set_model_version_tag(MODEL_NAME, version, "feature_set", name)
-    client.set_registered_model_alias(MODEL_NAME, alias, version)
-    logger.info(
-        "Registered %s version %s (%s) as @%s: MAE %.2f, baseline %.2f",
-        MODEL_NAME,
-        version,
-        name,
-        alias,
-        metrics["mae"],
-        metrics["baseline_mae"],
+        tag_snapshots(snapshots, run.info.run_id)
+    if not snapshots.stable:
+        logger.warning(
+            "A table changed while the features were read, so the snapshot ids are approximate"
+        )
+    number = int(info.registered_model_version)
+    client = model_registry.client()
+    client.set_model_version_tag(
+        config.MODEL_NAME, str(number), model_registry.FEATURE_SET_TAG, ",".join(views)
     )
-    return version
+    role = ROLE_OF_VERSION[version]
+    model_registry.set_alias(role, number)
+    return Trained(run.info.run_id, number, role, result)
+
+
+def logged_scores(version: str) -> dict[str, float]:
+    """Returns the test scores of the latest training run of a version, as MLflow logged them.
+
+    Raises:
+        LookupError: When the version has not been trained.
+    """
+    mlflow.set_tracking_uri(config.MLFLOW_URI)
+    runs = mlflow.search_runs(
+        experiment_names=[config.EXPERIMENT],
+        filter_string=f"attributes.run_name = 'xgboost-{version}'",
+        order_by=["attributes.start_time DESC"],
+        max_results=1,
+    )
+    if runs.empty:
+        raise LookupError(f"version {version} has not been trained")
+    row = runs.iloc[0]
+    names = ["mae", "rmse", "r2", "baseline_mae", "baseline_rmse", "baseline_r2"]
+    return {name: float(row[f"metrics.{name}"]) for name in names}
+
+
+def print_scores(values: dict[str, float]) -> None:
+    for name, value in values.items():
+        print(f"{name:14s}{value:8.3f}")
+
+
+def main() -> None:
+    """Parses the command line, then trains a version and prints its scores, or shows them."""
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument(
+        "--version", choices=sorted(ROLE_OF_VERSION), help="train this version"
+    )
+    action.add_argument(
+        "--show",
+        choices=sorted(ROLE_OF_VERSION),
+        help="print the scores of its latest run",
+    )
+    args = parser.parse_args()
+    if args.show:
+        print_scores(logged_scores(args.show))
+        return
+    trained = train(args.version)
+    print(f"model version {trained.model_version} is the {trained.role}")
+    print_scores(trained.scores)
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
-    parser = argparse.ArgumentParser(
-        description="Trains and registers one model version."
-    )
-    parser.add_argument("--version", required=True, choices=list(FEATURE_SETS))
-    train(parser.parse_args().version)
+    main()

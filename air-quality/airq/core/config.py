@@ -49,9 +49,13 @@ ASSISTANT_EXPERIMENT = "airq-assistant"
 # The assistant. AIRQ_MODEL is a Pydantic AI model name: `ollama:<model>` for a model on the host's
 # Ollama, or a hosted one such as `anthropic:<model>`.
 ASSISTANT_MODEL = os.getenv("AIRQ_MODEL", "ollama:qwen3:4b-instruct")
-# The judge of the evaluation. It has to return structured output, and the plain `qwen3.5:9b` tag
-# answers a request for it with HTTP 501, so the judge is the `q4_K_M` build of the same model.
+# The judge of the evaluation, an MLflow model name. It holds about 5 GB, so it fits in memory
+# beside the assistant.
 JUDGE_MODEL = os.getenv("AIRQ_JUDGE_MODEL", "ollama:/qwen3.5:9b-q4_K_M")
+# The experiment that keeps each check of the judge against the labelled answers.
+JUDGE_EXPERIMENT = "airq-judge"
+# The embedding model that MLflow's align() uses to find similar labelled answers.
+EMBEDDING_MODEL = os.getenv("AIRQ_EMBEDDING_MODEL", "ollama:/qwen3-embedding:0.6b")
 # Ollama as the process reaches it. Airflow's container gets the host's address in LLM_BASE_URL.
 OLLAMA_URL = os.getenv("LLM_BASE_URL", "http://127.0.0.1:11434/v1")
 # Evaluation on one local model server: two questions at a time, and longer limits than MLflow's

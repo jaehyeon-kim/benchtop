@@ -1,6 +1,9 @@
 odctl>=1.12.0,<2
 desflow[iceberg]>=1.3.0,<2
 mlflow==3.18.0
+judgy==0.1.0
+dspy==3.4.1
+litellm==1.113.4
 opentelemetry-exporter-otlp-proto-http==1.46.1
 feast[duckdb,iceberg,postgres]==0.68.0
 pydantic-ai-slim[openai]==2.79.0

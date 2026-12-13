@@ -5,7 +5,8 @@ python -m airq.stores.cleanup
 It returns the stack to the state straight after `python -m airq.stack up`, so the steps can be
 run again from the start. It removes only this project's objects:
 
-- Airflow: the DAG files in `s3://airflow/dags`, then the DAGs and their run history.
+- Airflow: this project's DAG and package files in `s3://airflow/dags`, keeping other projects'
+  files there, then the DAGs and their run history.
 - MLflow: the registered model, the prompt, the evaluation dataset, and the runs, logged models,
   traces and artifact files of the two experiments. The experiments stay, empty, because MLflow
   does not let a deleted experiment's name be used again.
@@ -18,6 +19,7 @@ gone is skipped, so running it twice is safe.
 
 import argparse
 import time
+from collections.abc import Callable
 
 import mlflow
 import requests
@@ -34,14 +36,26 @@ STALE_SECONDS = 120  # how long Airflow may take to notice that a DAG's file is 
 DAG_IDS = ["airq_features", "airq_training", "airq_inference", "airq_assistant_eval"]
 
 
-def delete_prefix(bucket: str, prefix: str) -> int:
-    """Deletes every object under a prefix and returns how many there were."""
+def delete_prefix(
+    bucket: str, prefix: str, only: Callable[[str], bool] | None = None
+) -> int:
+    """Deletes the objects under a prefix and returns how many it deleted.
+
+    Args:
+        bucket: The bucket.
+        prefix: The prefix whose objects are deleted.
+        only: When given, only the keys it returns True for are deleted.
+    """
     client = s3.client()
     count = 0
     for page in client.get_paginator("list_objects_v2").paginate(
         Bucket=bucket, Prefix=prefix
     ):
-        keys = [{"Key": item["Key"]} for item in page.get("Contents", [])]
+        keys = [
+            {"Key": item["Key"]}
+            for item in page.get("Contents", [])
+            if only is None or only(item["Key"])
+        ]
         if keys:
             client.delete_objects(Bucket=bucket, Delete={"Objects": keys})
             count += len(keys)
@@ -51,9 +65,12 @@ def delete_prefix(bucket: str, prefix: str) -> int:
 def remove_airflow() -> None:
     """Deletes the DAG files, waits until Airflow marks each DAG stale, then deletes the DAGs.
 
-    A DAG whose file still exists would be listed again, so the files go first.
+    A DAG whose file still exists would be listed again, so the files go first. Only this
+    project's files are deleted; other projects' files under the DAG prefix stay.
     """
-    files = delete_prefix(config.DAG_BUCKET, f"{config.DAG_PREFIX}/")
+    files = delete_prefix(
+        config.DAG_BUCKET, f"{config.DAG_PREFIX}/", only=s3.is_project_key
+    )
     try:
         headers = airflow.headers()
     except requests.ConnectionError:

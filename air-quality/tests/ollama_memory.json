@@ -1,0 +1,21 @@
+{
+  "source": "GET /api/ps during Airflow's airq_assistant_eval run manual__2026-12-13T23:14:54.993534+00:00, Ollama 0.40.21",
+  "time": "2026-12-14 10:15:16 (UTC+11)",
+  "models": [
+    {
+      "name": "qwen3.5:9b-q4_K_M",
+      "size": 5027838033,
+      "context_length": 8192,
+      "runner": "llamacpp",
+      "size_gb": 5.0
+    },
+    {
+      "name": "qwen3:4b-instruct",
+      "size": 3877571133,
+      "context_length": 8192,
+      "runner": "llamacpp",
+      "size_gb": 3.9
+    }
+  ],
+  "total_gb": 8.9
+}

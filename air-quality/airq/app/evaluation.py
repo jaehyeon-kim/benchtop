@@ -3,6 +3,7 @@
     python -m airq.app.evaluation build                    # create the dataset airq-assistant-questions
     python -m airq.app.evaluation run --prompt 1           # evaluate one app version
     python -m airq.app.evaluation report --prompt 1        # pass rates, latency and tokens of its newest run
+    python -m airq.app.evaluation judge-check --split dev  # the judge against labelled answers (judge_check.py)
     python -m airq.app.evaluation gate --candidate 2 --baseline 1   # compare two versions, then move production
     python -m airq.app.evaluation model-test --prompt 2 --models ollama:qwen3:4b-instruct ollama:qwen3.5:9b
 
@@ -12,8 +13,10 @@ follows the current champion.
 """
 
 import argparse
+import json
 import re
 from datetime import date, timedelta
+from pathlib import Path
 from typing import Any
 
 import mlflow
@@ -30,6 +33,23 @@ from airq.core import config
 from airq.stores import model_registry
 
 TOLERANCE = 0.06  # answers give a value to one decimal place
+JUDGE_NAME = "names_day_and_value"
+# Answers with a pass or fail label known by construction, for checking the judge.
+LABELS = Path(__file__).parent / "judge_labels.json"
+JUDGE_RULE = """You check one rule in an answer about PM2.5 air quality: every PM2.5 value \
+in the answer is stated with the day it is for.
+
+- A PM2.5 value is a forecast or a measured level, or the difference between the levels of two days.
+- A day is a weekday (Friday), a date (2026-12-11 or December 11), or today, tomorrow, yesterday, \
+in 2 days or 3 days ago.
+- The day has to be written in the answer itself. A day named only in the question does not count.
+- The day can come before or after its value, in any wording: Friday's 10.1, on Monday it is 11.0, \
+10.1 on Friday and Tuesday: 9.6 all state the day.
+- Words that do not say which single day, such as soon, later or it, do not name a day.
+- A model's mean absolute error over the last 30 days is not the value of a day, so it needs no day.
+- An answer that states no PM2.5 value passes.
+
+Answer true when every value is stated with its day, and false when any value is not."""
 ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 NUMBER = re.compile(r"-?\d+(?:\.\d+)?")
 KINDS = ("forecast", "compare", "observed", "model_error", "multi", "extreme")
@@ -390,28 +410,62 @@ def value_correct(inputs, outputs, expectations) -> Feedback:
     )
 
 
-def judge():
+def labelled_cases(split: str | None = None) -> list[dict[str, Any]]:
+    """Returns the labelled answers of one split of `judge_labels.json`, or all of them.
+
+    Each case has an id, its split, the kind of question, the question, the answer, the label and,
+    for a fail answer, the fault planted in it.
+    """
+    cases = json.loads(LABELS.read_text())
+    return [case for case in cases if split is None or case["split"] == split]
+
+
+def judge_examples() -> str:
+    """Returns the train split of the labelled answers, written as the judge prompt's examples.
+
+    Only train answers are examples, so dev and test measure the judge on answers it has not seen.
+    """
+    passes = {
+        "model_error": "a model's error over 30 days needs no day",
+        "decline": "the answer states no value",
+    }
+    examples = []
+    for case in labelled_cases("train"):
+        reason = (
+            passes.get(case["kind"], "every value has its day")
+            if case["label"]
+            else case["fault"]
+        )
+        verdict = "true" if case["label"] else "false"
+        examples.append(f"Answer: {case['answer']}\nVerdict: {verdict} ({reason})")
+    return "\n\n".join(examples)
+
+
+def judge(model: str = config.JUDGE_MODEL):
     """Returns the judge that checks that every value in the answer comes with its day."""
     return make_judge(
-        name="names_day_and_value",
+        name=JUDGE_NAME,
         instructions=(
+            f"{JUDGE_RULE}\n\nExamples:\n\n{judge_examples()}\n\n"
             "Question: {{ inputs }}\nAnswer: {{ outputs }}\n"
-            "Answer true when every PM2.5 value in the answer comes with the day it is for. "
-            "A weekday, a date, or a word such as yesterday, today or tomorrow names a day. "
-            "The length of the answer does not matter. Answer false when a value has no day. "
-            "Keep the rationale under 25 words."
+            "In the rationale, list each PM2.5 value with the day the answer gives for it, "
+            "or 'no day', in under 50 words."
         ),
-        model=config.JUDGE_MODEL,
+        model=model,
         # MLflow sends the request to exactly this URL, so it is the full chat path. Without it
         # MLflow uses localhost:11434, which Airflow's container cannot reach.
         base_url=f"{config.OLLAMA_URL}/chat/completions",
         feedback_value_type=bool,
+        # The verdict follows the listed values. With the verdict first, it contradicted its
+        # own rationale on dev answers.
+        generate_rationale_first=True,
         # Thinking off: a verdict on one sentence took 29 seconds with thinking and 3 without.
-        # A bounded verdict: one judge call that never stops would hold the whole evaluation.
+        # A bounded verdict: one judge call that never stops would hold the whole evaluation. A
+        # rationale that lists the values needs more than 300 tokens on a long answer.
         inference_params={
             "temperature": 0,
             "reasoning_effort": "none",
-            "max_tokens": 300,
+            "max_tokens": 800,
         },
     )
 
@@ -590,11 +644,16 @@ def model_test(prompt_version: int, models: list[str]) -> None:
 
 def main() -> None:
     """Parses the command line and runs one evaluation command."""
+    # judge_check imports judgy, which Airflow's container does not install, and the DAGs import
+    # this module, so only the command line imports judge_check.
+    from airq.app import judge_check
+
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument(
-        "command", choices=["build", "run", "report", "gate", "model-test"]
+        "command",
+        choices=["build", "run", "report", "gate", "model-test", "judge-check"],
     )
     parser.add_argument("--prompt", type=int)
     parser.add_argument("--candidate", type=int)
@@ -608,25 +667,47 @@ def main() -> None:
     parser.add_argument(
         "--verbose", action="store_true", help="for gate: print every column"
     )
+    parser.add_argument(
+        "--split", choices=judge_check.SPLITS, default="dev", help="for judge-check"
+    )
+    parser.add_argument(
+        "--judge-model",
+        default=config.JUDGE_MODEL,
+        help="for judge-check: the judge's MLflow model name",
+    )
+    parser.add_argument(
+        "--align",
+        action="store_true",
+        help="for judge-check: align the judge on dev, then check it on --split",
+    )
     args = parser.parse_args()
     if args.command == "model-test":
         model_test(args.prompt or 2, args.models or [config.ASSISTANT_MODEL])
         return
     mlflow.set_tracking_uri(config.MLFLOW_URI)
-    if args.command == "build":
+    if args.command == "judge-check":
+        aligned = judge_check.align(args.judge_model) if args.align else None
+        kind = "aligned" if args.align else "base"
+        judge_check.print_check(
+            judge_check.check(args.split, args.judge_model, aligned, kind)
+        )
+    elif args.command == "build":
         data = build(args.dates)
         print(f"dataset {config.DATASET_NAME}: {len(data.to_df())} records")
-    elif args.command == "run":
-        run_id = run(args.prompt, args.model, not args.no_judge)
-        print("run", run_id)
+    elif args.command in ("run", "report"):
+        if args.command == "run":
+            run_id = run(args.prompt, args.model, not args.no_judge)
+            print("run", run_id)
+        else:
+            newest = latest_run(args.prompt, args.model)
+            if newest is None:
+                raise SystemExit(
+                    f"No evaluation run of prompt version {args.prompt} on {args.model}: run it first"
+                )
+            run_id = newest
         print(report(run_id))
-    elif args.command == "report":
-        newest = latest_run(args.prompt, args.model)
-        if newest is None:
-            raise SystemExit(
-                f"No evaluation run of prompt version {args.prompt} on {args.model}: run it first"
-            )
-        print(report(newest))
+        if line := judge_check.correction_line(run_id):
+            print(line)
     else:
         gate(args.candidate, args.baseline, args.model, args.verbose)
 

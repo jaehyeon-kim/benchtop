@@ -23,7 +23,10 @@ Feast is a registry of features and a way to read them as of a point in time.
 - An **entity** is what a row is about. Here it is the station and the lead.
 - A **feature view** says which columns of a table are features and for how long a value stays valid (`ttl`). `weather_v1` reads `daily_weather` with a 12-hour `ttl`.
 - A **point-in-time join** gives each training row the feature values that were true at its timestamp, and no later ones.
-- An **on-demand view** computes a feature when it is asked for. `calendar_v2` computes the weekend flag from the day, because inference needs it for days that have no stored row yet.
+- A **transformation** turns data into a feature, and there are three kinds, by where it runs:
+  - A **model-independent transformation (MIT)** runs in the feature pipeline, and its stored output serves any model. The pipeline turns each day's 24 hourly forecasts into `temperature_2m_mean`, `wind_speed_10m_mean` and `wet_hours` (`airq/feature/simulation.py`).
+  - A **model-dependent transformation (MDT)** is fitted on one model's training data, then applied in both training and inference. The project has none, because XGBoost splits on raw values. A linear model would need one: scaling `temperature_2m_mean` by the training set's mean and standard deviation.
+  - An **on-demand transformation (ODT)** runs each time a feature is asked for. Here it is the on-demand view `calendar_v2`, which computes `is_weekend` from the day, because inference needs it for days that have no stored row yet.
 
 `feast plan` prints the registry diff before `apply` changes anything. For v2 it lists `calendar_v2` as added and `weather_v1` as unchanged, which shows that v1 keeps working. Feast's Iceberg source takes no snapshot, so training records the Iceberg snapshot ids before and after it reads, tags those snapshots so expiry keeps them, and logs them to MLflow. The code is in `airq/stores/feature_store.py` and `airq/training/dataset.py`.
 

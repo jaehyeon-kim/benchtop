@@ -1,11 +1,15 @@
 from datetime import date
 
+import mlflow
 import pytest
-from pydantic_ai import RunContext
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
 
 from airq.app import assistant, reports
+from airq.core import config
+from airq.stores import model_registry
 
 TODAY = date(2026, 11, 28)  # a Saturday
 
@@ -32,11 +36,14 @@ def forecasts(monkeypatch):
     monkeypatch.setattr(
         reports, "observed", lambda day, today: 20.97 if day < today else None
     )
-    monkeypatch.setattr(
-        reports,
-        "model_error",
-        lambda today, last_days=30: {"champion": (1, 2.8), "challenger": (3, 1.6)},
-    )
+
+    def model_error(today, last_days=30):
+        return {
+            "champion": reports.ModelError(1, 2.8),
+            "challenger": reports.ModelError(3, 1.6),
+        }
+
+    monkeypatch.setattr(reports, "model_error", model_error)
 
 
 @pytest.mark.parametrize(
@@ -100,10 +107,44 @@ def test_the_agent_calls_a_tool_and_answers(forecasts):
     with agent.override(model=model):
         result = agent.run_sync("forecast for tomorrow", deps=TODAY)
     assert result.output == "done"
-    tool_returns = [
-        part.content
-        for message in result.all_messages()
-        for part in message.parts
-        if part.part_kind == "tool-return"
-    ]
+    tool_returns = []
+    for message in result.all_messages():
+        for part in message.parts:
+            if part.part_kind == "tool-return":
+                tool_returns.append(part.content)
     assert tool_returns and all(isinstance(item, str) for item in tool_returns)
+
+
+def test_a_failed_agent_run_gives_an_empty_answer_the_error_and_an_error_trace(
+    tmp_path, monkeypatch
+):
+    def fail(messages, info):
+        raise RuntimeError("the model server did not answer")
+
+    def failing_agent(model_name, instructions):
+        return Agent(FunctionModel(fail))
+
+    before = mlflow.get_tracking_uri()
+    mlflow.set_tracking_uri(f"sqlite:///{tmp_path}/mlflow.db")
+    # Without an artifact location MLflow writes artifacts to ./mlruns in the working folder.
+    experiment = mlflow.create_experiment(
+        "failed-run", artifact_location=(tmp_path / "artifacts").as_uri()
+    )
+    mlflow.set_experiment(experiment_id=experiment)
+    mlflow.genai.register_prompt(
+        name=config.PROMPT_NAME, template="Today is {{weekday}} {{today}}."
+    )
+    monkeypatch.setattr(model_registry, "versions", dict)
+    monkeypatch.setattr(assistant, "build_agent", failing_agent)
+    try:
+        app = assistant.Assistant(model_name="test", prompt_version=1)
+        reply = app.ask("forecast?", TODAY)
+        state = mlflow.get_trace(reply.trace_id).info.state
+    finally:
+        # `ask` sets an active model, which later tests would otherwise log metrics against.
+        mlflow.clear_active_model()
+        mlflow.set_tracking_uri(before)
+    assert reply.text == ""
+    assert reply.error is not None
+    assert "did not answer" in reply.error
+    assert state == "ERROR"

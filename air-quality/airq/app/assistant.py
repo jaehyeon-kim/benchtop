@@ -25,23 +25,45 @@ from pydantic_ai.providers.ollama import OllamaProvider
 
 from airq.app import prompts, reports
 from airq.core import config, days
-from airq.stores import model_registry
+from airq.stores import model_registry, ollama
 
-OLLAMA_PREFIX = "ollama:"
+
+class AssistantFailed(Exception):
+    """The agent did not answer, for example because the model server did not respond."""
 
 
 @dataclass(frozen=True)
-class Reply:
-    """What `Assistant.ask` returns: the answer text and the id of its trace."""
+class _Reply:
+    """What `Assistant.ask` returns: the answer, the id of its trace, and the failure if any.
+
+    When the agent fails, `text` is empty and `error` says why, so the trace records the failure
+    and a caller decides how to show it.
+    """
 
     text: str
     trace_id: str | None
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class _ParsedDays:
+    """What the user wrote as days: the days that parse, and the texts that do not."""
+
+    read: list[date]
+    unread: list[str]
 
 
 def parse_day(text: str, today: date) -> date | None:
     """Reads a day the way a user writes it, such as `tomorrow`, `next Saturday` or `1 December`.
 
     A weekday name means the next one, and `last` or `ago` means the past.
+
+    Args:
+        text: The day as the user wrote it.
+        today: The date the words are relative to.
+
+    Returns:
+        The day, or None when the text is not a day.
     """
     settings = {
         # dateparser reads a day as local time, so the base has no time zone.
@@ -56,7 +78,11 @@ def _label(day: date) -> str:
     return f"{day:%A} {day.isoformat()}"
 
 
-def _days(texts: list[str], today: date) -> tuple[list[date], list[str]]:
+def _version_uri(version: int) -> str:
+    return f"prompts:/{config.PROMPT_NAME}/{version}"
+
+
+def _parse_days(texts: list[str], today: date) -> _ParsedDays:
     """Splits what the user wrote into days that parse and texts that do not."""
     found, unread = [], []
     for text in texts:
@@ -65,7 +91,7 @@ def _days(texts: list[str], today: date) -> tuple[list[date], list[str]]:
             unread.append(text)
         else:
             found.append(day)
-    return found, unread
+    return _ParsedDays(found, unread)
 
 
 def get_forecast(ctx: RunContext[date], days: list[str]) -> str:
@@ -74,11 +100,14 @@ def get_forecast(ctx: RunContext[date], days: list[str]) -> str:
     Args:
         ctx: The run, whose dependency is today's date.
         days: The days as the user wrote them, such as "tomorrow" or "next Saturday".
+
+    Returns:
+        One line for each day, and a line naming the lowest and the highest of several.
     """
-    found, unread = _days(days, ctx.deps)
-    lines = [f"Could not read the day {text!r}." for text in unread]
+    parsed = _parse_days(days, ctx.deps)
+    lines = [f"Could not read the day {text!r}." for text in parsed.unread]
     made = []
-    for day in found:
+    for day in parsed.read:
         forecast = reports.champion_forecast(day, ctx.deps)
         if forecast is None:
             lines.append(f"{_label(day)}: no forecast has been made for this day.")
@@ -104,11 +133,14 @@ def compare_forecast(ctx: RunContext[date], first_day: str, second_day: str) -> 
         ctx: The run, whose dependency is today's date.
         first_day: The first day as the user wrote it.
         second_day: The second day as the user wrote it.
+
+    Returns:
+        The two values and the higher day, or a sentence saying why it cannot compare.
     """
-    found, unread = _days([first_day, second_day], ctx.deps)
-    if unread or len(found) != 2:
-        return f"Could not read the days {unread or [first_day, second_day]!r}."
-    first, second = (reports.champion_forecast(day, ctx.deps) for day in found)
+    parsed = _parse_days([first_day, second_day], ctx.deps)
+    if parsed.unread or len(parsed.read) != 2:
+        return f"Could not read the days {parsed.unread or [first_day, second_day]!r}."
+    first, second = (reports.champion_forecast(day, ctx.deps) for day in parsed.read)
     if first is None or second is None:
         return "No forecast has been made for one of the days."
     higher, lower = (first, second) if first.value >= second.value else (second, first)
@@ -124,16 +156,18 @@ def get_observed(ctx: RunContext[date], days: list[str]) -> str:
     Args:
         ctx: The run, whose dependency is today's date.
         days: The days as the user wrote them, such as "yesterday" or "1 December".
+
+    Returns:
+        One line for each day, with the measured value or a note that there is none.
     """
-    found, unread = _days(days, ctx.deps)
-    lines = [f"Could not read the day {text!r}." for text in unread]
-    for day in found:
+    parsed = _parse_days(days, ctx.deps)
+    lines = [f"Could not read the day {text!r}." for text in parsed.unread]
+    for day in parsed.read:
         value = reports.observed(day, ctx.deps)
-        lines.append(
-            f"{_label(day)}: measured {value:.1f}."
-            if value is not None
-            else f"{_label(day)}: no measurement for this day."
-        )
+        if value is None:
+            lines.append(f"{_label(day)}: no measurement for this day.")
+        else:
+            lines.append(f"{_label(day)}: measured {value:.1f}.")
     return "\n".join(lines)
 
 
@@ -143,39 +177,50 @@ def get_model_error(ctx: RunContext[date], last_days: int = 30) -> str:
     Args:
         ctx: The run, whose dependency is today's date.
         last_days: How many days before today to score.
+
+    Returns:
+        One line for each role, and a line naming the more accurate one when there are two.
     """
     errors = reports.model_error(ctx.deps, last_days)
     if not errors:
         return "No forecast has been scored yet."
     lines = [
-        f"{role} (model version {version}): mean absolute error {error:.2f} over the last {last_days} days."
-        for role, (version, error) in errors.items()
+        f"{role} (model version {scored.version}): mean absolute error {scored.error:.2f} over the last {last_days} days."
+        for role, scored in errors.items()
     ]
     if len(errors) == 2:
-        better = min(errors, key=lambda role: errors[role][1])
+        better = min(errors, key=lambda role: errors[role].error)
         lines.append(f"The {better} has been more accurate.")
     return "\n".join(lines)
 
 
-def build_model(name: str) -> OpenAIChatModel | str:
+def _build_model(name: str) -> OpenAIChatModel | str:
     """Returns the Pydantic AI model for a name: an Ollama model on the host, or a hosted one by its name."""
-    if name.startswith(OLLAMA_PREFIX):
+    if ollama.is_ollama(name):
         return OpenAIChatModel(
-            name.removeprefix(OLLAMA_PREFIX),
+            name.removeprefix(config.OLLAMA_PREFIX),
             provider=OllamaProvider(base_url=config.OLLAMA_URL),
         )
     return name
 
 
 def build_agent(model_name: str, instructions: str) -> Agent:
-    """Builds the agent: four tools and the registered prompt as instructions."""
+    """Builds the agent: four tools and the registered prompt as instructions.
+
+    Args:
+        model_name: A Pydantic AI model name: `ollama:<model>` or a hosted one.
+        instructions: The system prompt, with today's date filled in.
+
+    Returns:
+        The agent, with a bounded output and time, and `today` as its dependency type.
+    """
     # Bounded output and time: a model that loops must fail the question, not stop the evaluation.
     settings = OpenAIChatModelSettings(temperature=0, max_tokens=600, timeout=120)
-    if model_name.startswith(OLLAMA_PREFIX):
+    if ollama.is_ollama(model_name):
         # Ollama models that think are told not to: the answers are short lookups.
         settings["openai_reasoning_effort"] = "none"
     return Agent(
-        build_model(model_name),
+        _build_model(model_name),
         deps_type=date,
         instructions=instructions,
         tools=[get_forecast, compare_forecast, get_observed, get_model_error],
@@ -187,7 +232,7 @@ def setup() -> None:
     """Points MLflow at the stack, traces every agent run, and sends traces to `telemetry` as well.
 
     The dual export sends one trace to MLflow and to Tempo, over OTLP/HTTP. Inside Airflow's
-    container the traces go to MLflow only.
+    container the traces go to MLflow only. It returns nothing.
     """
     # MLflow 3.18's Pydantic AI autolog still calls `usage()`, which Pydantic AI 2 made a property.
     warnings.filterwarnings("ignore", message=".*`usage` is a property.*")
@@ -207,17 +252,20 @@ class Assistant:
         alias: str | None = None,
         prompt_version: int | None = None,
     ):
-        """Loads the prompt, either the version given or the one an alias points at (`production` by default)."""
-        uri = (
-            f"prompts:/{config.PROMPT_NAME}/{prompt_version}"
-            if prompt_version
-            else None
-        )
-        self.prompt = (
-            mlflow.genai.load_prompt(uri)
-            if uri
-            else prompts.load(alias or config.PROMPT_ALIAS)
-        )
+        """Loads the prompt, either the version given or the one an alias points at (`production` by default).
+
+        Args:
+            model_name: A Pydantic AI model name: `ollama:<model>` or a hosted one.
+            alias: The prompt alias to load, `production` by default. Ignored with `prompt_version`.
+            prompt_version: The prompt version to load.
+
+        Raises:
+            LookupError: When the prompt is not registered and an alias is loaded.
+        """
+        if prompt_version:
+            self.prompt = mlflow.genai.load_prompt(_version_uri(prompt_version))
+        else:
+            self.prompt = prompts.load(alias or config.PROMPT_ALIAS)
         self.model_name = model_name
         self.session_id: str | None = None
         self.trace_tags: dict[str, str] = {}
@@ -236,7 +284,7 @@ class Assistant:
         mlflow.set_logged_model_tags(active.model_id, tags)
         self.trace_tags = tags
 
-    def ask(self, question: str, today: date | None = None) -> Reply:
+    def ask(self, question: str, today: date | None = None) -> _Reply:
         """Answers one question as of `today`, which is the date in the prompt and the agent's dependency.
 
         The trace gets its tags after it ends, through the client, because with the OTLP dual export
@@ -248,36 +296,42 @@ class Assistant:
                 measured day). An evaluation record fixes it.
 
         Returns:
-            The answer text and the trace id.
+            The answer text and the trace id, or an empty text and the error when the agent fails.
         """
+        text, error = "", None
         # The session id is trace metadata, which MLflow's session search reads. It is set for the
         # trace that the call creates, because metadata cannot change after a trace ends.
         with mlflow.tracing.context(session_id=self.session_id):
-            text = self._answer(question, today or days.today())
+            try:
+                text = self._answer(question, today or days.today())
+            except AssistantFailed as failure:
+                error = str(failure)
         trace_id = mlflow.get_last_active_trace_id(thread_local=True)
         if trace_id:
             client = MlflowClient()
             for key, value in self.trace_tags.items():
                 client.set_trace_tag(trace_id, key, value)
-        return Reply(text, trace_id)
+        return _Reply(text, trace_id, error)
 
     @mlflow.trace(name="airq_assistant")
     def _answer(self, question: str, today: date) -> str:
-        """Runs the agent inside the trace and returns its answer, or the error when it fails."""
+        """Runs the agent inside the trace and returns its answer.
+
+        Raises:
+            AssistantFailed: When the agent run fails; the trace records it as an error.
+        """
         self._record_versions()
         # Loading the prompt inside the trace links this version to the trace.
-        prompt = mlflow.genai.load_prompt(
-            f"prompts:/{config.PROMPT_NAME}/{self.prompt.version}"
-        )
+        prompt = mlflow.genai.load_prompt(_version_uri(self.prompt.version))
         instructions = prompt.format(today=today.isoformat(), weekday=f"{today:%A}")
         agent = build_agent(self.model_name, instructions)
         try:
             return str(agent.run_sync(question, deps=today).output)
-        except Exception as error:  # noqa: BLE001  the user gets the failure as the answer
-            return f"The assistant failed: {error}"
+        except Exception as error:
+            raise AssistantFailed(str(error)) from error
 
 
-def last_trace_id() -> str:
+def _last_trace_id() -> str:
     """Returns the id of the newest answer asked outside an evaluation.
 
     Raises:
@@ -298,12 +352,26 @@ def last_trace_id() -> str:
 
 
 def resolve(trace_id: str) -> str:
-    """Returns the trace id, or the newest answer's id when it is `last`."""
-    return last_trace_id() if trace_id == "last" else trace_id
+    """Returns the trace id, or the newest answer's id when it is `last`.
+
+    Args:
+        trace_id: A trace id, or `last`.
+
+    Returns:
+        The trace id.
+
+    Raises:
+        LookupError: When it is `last` and no question has been asked.
+    """
+    return _last_trace_id() if trace_id == "last" else trace_id
 
 
 def main() -> None:
-    """Asks one question from the command line, or prints a trace's tags."""
+    """Asks one question from the command line, or prints a trace's tags.
+
+    Raises:
+        SystemExit: When MLflow refuses the question, with MLflow's message.
+    """
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -320,7 +388,11 @@ def main() -> None:
     setup()
     if args.tags:
         tags = mlflow.get_trace(resolve(args.tags)).info.tags
-        print({k: v for k, v in sorted(tags.items()) if k.startswith("airq.")})
+        airq_tags = {}
+        for key, value in sorted(tags.items()):
+            if key.startswith("airq."):
+                airq_tags[key] = value
+        print(airq_tags)
         return
     if not args.question:
         parser.error("give a question, or --tags")
@@ -328,7 +400,7 @@ def main() -> None:
         reply = Assistant().ask(args.question, args.today)
     except MlflowException as error:
         raise SystemExit(str(error)) from error
-    print(reply.text)
+    print(reply.text or f"The assistant failed: {reply.error}")
     print(f"trace {reply.trace_id}")
 
 

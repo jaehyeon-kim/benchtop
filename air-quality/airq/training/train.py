@@ -26,14 +26,13 @@ from airq.core import config
 from airq.stores import iceberg, model_registry
 from airq.training import dataset
 
-logger = logging.getLogger(__name__)
+_logger = logging.getLogger(__name__)
 
-TEST_SHARE = 0.2
-ROLE_OF_VERSION = {"v1": "champion", "v2": "challenger"}
+_ROLE_OF_VERSION = {"v1": "champion", "v2": "challenger"}
 
 
 @dataclass(frozen=True)
-class Trained:
+class _Trained:
     """The result of one training run."""
 
     run_id: str
@@ -42,7 +41,18 @@ class Trained:
     scores: dict[str, float]
 
 
-def scores(
+@dataclass(frozen=True)
+class _Fit:
+    """A fitted model with the days it was fitted and tested on, its predictions and its scores."""
+
+    model: XGBRegressor
+    train_set: pd.DataFrame
+    test_set: pd.DataFrame
+    predicted: np.ndarray
+    scores: dict[str, float]
+
+
+def _scores(
     measured: pd.Series, predicted: pd.Series | list[float], prefix: str = ""
 ) -> dict[str, float]:
     """Returns the mean absolute error, the root mean squared error and R squared of a prediction."""
@@ -53,7 +63,7 @@ def scores(
     }
 
 
-def importance_chart(model: XGBRegressor, columns: tuple[str, ...]) -> plt.Figure:
+def _importance_chart(model: XGBRegressor, columns: tuple[str, ...]) -> plt.Figure:
     """Draws the model's feature importances as a bar chart in the project's chart style."""
     with (
         plt.xkcd(scale=0.5, length=100, randomness=2),
@@ -73,7 +83,7 @@ def importance_chart(model: XGBRegressor, columns: tuple[str, ...]) -> plt.Figur
     return figure
 
 
-def tag_snapshots(snapshots: dataset.Snapshots, run_id: str) -> None:
+def _tag_snapshots(snapshots: dataset.Snapshots, run_id: str) -> None:
     """Tags the Iceberg snapshots the run read, so that snapshot expiry keeps them."""
     for name, snapshot in snapshots.after.items():
         if snapshot is not None:
@@ -82,29 +92,67 @@ def tag_snapshots(snapshots: dataset.Snapshots, run_id: str) -> None:
             ).commit()
 
 
-def fit_and_score(
-    frame: pd.DataFrame, columns: tuple[str, ...]
-) -> tuple[XGBRegressor, pd.DataFrame, pd.DataFrame, np.ndarray, dict[str, float]]:
+def fit_and_score(frame: pd.DataFrame, columns: tuple[str, ...]) -> _Fit:
     """Fits the model on the first 80% of the days and scores it on the last 20%, with the baseline.
 
     The split keeps the days in order, so the model never trains on a day after one it is tested on.
+
+    Args:
+        frame: The training frame, one row for each day.
+        columns: The model's input columns.
 
     Returns:
         The model, the training days, the test days, the test predictions and the scores of the
         model and of the baseline (yesterday's PM2.5, prefixed `baseline_`).
     """
-    train_set, test_set = train_test_split(frame, test_size=TEST_SHARE, shuffle=False)
+    train_set, test_set = train_test_split(
+        frame, test_size=config.TEST_SHARE, shuffle=False
+    )
     model = XGBRegressor()
     model.fit(train_set[list(columns)], train_set["pm2_5"])
     predicted = model.predict(test_set[list(columns)])
     result = {
-        **scores(test_set["pm2_5"], predicted),
-        **scores(test_set["pm2_5"], test_set["pm2_5_lag1"], prefix="baseline_"),
+        **_scores(test_set["pm2_5"], predicted),
+        **_scores(test_set["pm2_5"], test_set["pm2_5_lag1"], prefix="baseline_"),
     }
-    return model, train_set, test_set, predicted, result
+    return _Fit(model, train_set, test_set, predicted, result)
 
 
-def train(version: str) -> Trained:
+def _log_run(
+    version: str,
+    feature_set: dataset.FeatureSet,
+    snapshots: dataset.Snapshots,
+    fit: _Fit,
+):
+    """Logs the parameters, scores, importance chart and model of one training run, in the active run.
+
+    Returns:
+        The MLflow model info, which holds the registered model version.
+    """
+    columns = feature_set.columns
+    mlflow.log_params(
+        {
+            "version": version,
+            "feature_set": ",".join(feature_set.views),
+            "features": ",".join(columns),
+            "train_days": len(fit.train_set),
+            "test_days": len(fit.test_set),
+            "test_first_day": str(fit.test_set["day"].min().date()),
+            "snapshots_before": snapshots.before,
+            "snapshots_after": snapshots.after,
+        }
+    )
+    mlflow.log_metrics(fit.scores)
+    mlflow.log_figure(_importance_chart(fit.model, columns), "feature_importance.png")
+    return mlflow.xgboost.log_model(
+        fit.model,
+        name="model",
+        signature=infer_signature(fit.test_set[list(columns)], fit.predicted),
+        registered_model_name=config.MODEL_NAME,
+    )
+
+
+def train(version: str) -> _Trained:
     """Trains a version, logs it to MLflow and gives it its alias.
 
     Args:
@@ -116,48 +164,32 @@ def train(version: str) -> Trained:
     Raises:
         KeyError: When `version` is not a known feature set.
     """
-    views, columns = dataset.FEATURE_SETS[version]
-    frame, snapshots = dataset.training_frame(version)
-    model, train_set, test_set, predicted, result = fit_and_score(frame, columns)
+    feature_set = dataset.FEATURE_SETS[version]
+    data = dataset.training_frame(version)
+    fit = fit_and_score(data.frame, feature_set.columns)
     mlflow.set_tracking_uri(config.MLFLOW_URI)
     mlflow.set_experiment(config.EXPERIMENT)
     with mlflow.start_run(run_name=f"xgboost-{version}") as run:
-        mlflow.log_params(
-            {
-                "version": version,
-                "feature_set": ",".join(views),
-                "features": ",".join(columns),
-                "train_days": len(train_set),
-                "test_days": len(test_set),
-                "test_first_day": str(test_set["day"].min().date()),
-                "snapshots_before": snapshots.before,
-                "snapshots_after": snapshots.after,
-            }
-        )
-        mlflow.log_metrics(result)
-        mlflow.log_figure(importance_chart(model, columns), "feature_importance.png")
-        info = mlflow.xgboost.log_model(
-            model,
-            name="model",
-            signature=infer_signature(test_set[list(columns)], predicted),
-            registered_model_name=config.MODEL_NAME,
-        )
-        tag_snapshots(snapshots, run.info.run_id)
-    if not snapshots.stable:
-        logger.warning(
+        info = _log_run(version, feature_set, data.snapshots, fit)
+        _tag_snapshots(data.snapshots, run.info.run_id)
+    if not data.snapshots.stable:
+        _logger.warning(
             "A table changed while the features were read, so the snapshot ids are approximate"
         )
     number = int(info.registered_model_version)
     client = model_registry.client()
     client.set_model_version_tag(
-        config.MODEL_NAME, str(number), model_registry.FEATURE_SET_TAG, ",".join(views)
+        config.MODEL_NAME,
+        str(number),
+        config.FEATURE_SET_TAG,
+        ",".join(feature_set.views),
     )
-    role = ROLE_OF_VERSION[version]
+    role = _ROLE_OF_VERSION[version]
     model_registry.set_alias(role, number)
-    return Trained(run.info.run_id, number, role, result)
+    return _Trained(run.info.run_id, number, role, fit.scores)
 
 
-def logged_scores(version: str) -> dict[str, float]:
+def _logged_scores(version: str) -> dict[str, float]:
     """Returns the test scores of the latest training run of a version, as MLflow logged them.
 
     Raises:
@@ -177,7 +209,8 @@ def logged_scores(version: str) -> dict[str, float]:
     return {name: float(row[f"metrics.{name}"]) for name in names}
 
 
-def print_scores(values: dict[str, float]) -> None:
+def _print_scores(values: dict[str, float]) -> None:
+    """Prints each score on its own line."""
     for name, value in values.items():
         print(f"{name:14s}{value:8.3f}")
 
@@ -189,20 +222,20 @@ def main() -> None:
     )
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument(
-        "--version", choices=sorted(ROLE_OF_VERSION), help="train this version"
+        "--version", choices=sorted(_ROLE_OF_VERSION), help="train this version"
     )
     action.add_argument(
         "--show",
-        choices=sorted(ROLE_OF_VERSION),
+        choices=sorted(_ROLE_OF_VERSION),
         help="print the scores of its latest run",
     )
     args = parser.parse_args()
     if args.show:
-        print_scores(logged_scores(args.show))
+        _print_scores(_logged_scores(args.show))
         return
     trained = train(args.version)
     print(f"model version {trained.model_version} is the {trained.role}")
-    print_scores(trained.scores)
+    _print_scores(trained.scores)
 
 
 if __name__ == "__main__":

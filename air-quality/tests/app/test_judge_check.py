@@ -7,36 +7,49 @@ import mlflow
 import pandas as pd
 import pytest
 
-from airq.app import evaluation, judge_check
+from airq.app import judge, judge_check
 from airq.core import config
+
+WEEKDAYS = (
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+)
 
 
 def verdict(label, given, case_id="c"):
     return judge_check.Verdict(case_id, "test", "forecast", "q", "a", label, given, "")
 
 
+def _names_a_weekday(answer):
+    return any(day in answer for day in WEEKDAYS)
+
+
 def test_each_split_is_balanced_and_sized_as_the_guide_sets():
-    cases = evaluation.labelled_cases()
+    cases = judge.labelled_cases()
     sizes = {}
-    for split in judge_check.SPLITS:
-        labels = [case["label"] for case in evaluation.labelled_cases(split)]
+    for split in config.SPLITS:
+        labels = [case["label"] for case in judge.labelled_cases(split)]
         assert labels.count(True) == labels.count(False), split
         sizes[split] = len(labels) / len(cases)
     assert 0.10 <= sizes["train"] <= 0.20
     assert 0.40 <= sizes["dev"] <= 0.45
     assert 0.40 <= sizes["test"] <= 0.45
-    held_out = [c for c in cases if c["split"] != "train"]
+    held_out = [*judge.labelled_cases("dev"), *judge.labelled_cases("test")]
     assert sum(c["label"] for c in held_out) >= 30
     assert sum(not c["label"] for c in held_out) >= 30
 
 
 def test_a_fail_answer_stays_in_the_split_of_the_pass_answer_it_was_built_from():
-    cases = evaluation.labelled_cases()
-    split_of_pass = {
-        case["id"].removesuffix("-pass"): case["split"]
-        for case in cases
-        if case["label"]
-    }
+    cases = judge.labelled_cases()
+    split_of_pass = {}
+    for case in cases:
+        if case["label"]:
+            split_of_pass[case["id"].removesuffix("-pass")] = case["split"]
     for case in cases:
         if not case["label"]:
             assert case["fault"], case["id"]
@@ -44,8 +57,8 @@ def test_a_fail_answer_stays_in_the_split_of_the_pass_answer_it_was_built_from()
 
 
 def test_the_judge_prompt_takes_its_examples_from_train_only():
-    examples = evaluation.judge_examples()
-    cases = evaluation.labelled_cases()
+    examples = judge.judge_examples()
+    cases = judge.labelled_cases()
     assert len({case["answer"] for case in cases}) == len(cases)
     for case in cases:
         assert (f"Answer: {case['answer']}\n" in examples) is (case["split"] == "train")
@@ -66,9 +79,11 @@ def shape(answer):
 
 def test_no_test_answer_is_a_near_copy_of_a_train_or_dev_answer():
     """A test answer whose shape is 0.85 or more like a seen answer measures the tuned prompt on seen shapes."""
-    cases = evaluation.labelled_cases()
-    seen = [shape(c["answer"]) for c in cases if c["split"] != "test"]
-    for case in evaluation.labelled_cases("test"):
+    seen = []
+    for split in ("train", "dev"):
+        for case in judge.labelled_cases(split):
+            seen.append(shape(case["answer"]))
+    for case in judge.labelled_cases("test"):
         test_shape = shape(case["answer"])
         closest = max(SequenceMatcher(None, test_shape, s).ratio() for s in seen)
         assert closest < 0.85, case["id"]
@@ -84,8 +99,22 @@ RUNS = [
 
 def kept_run(run_id):
     """The one kept judge check whose run id starts with run_id."""
-    (found,) = [run for run in RUNS if run["run"].startswith(run_id)]
-    return found
+    found = []
+    for run in RUNS:
+        if run["run"].startswith(run_id):
+            found.append(run)
+    (only,) = found
+    return only
+
+
+def kept_base_run_on_rewritten_test_answers():
+    """The one kept check of the base judge on the rewritten test answers."""
+    found = []
+    for run in RUNS:
+        if run["test_answers"] == "rewritten" and run["judge"] == "base":
+            found.append(run)
+    (only,) = found
+    return only
 
 
 def table_rows(text):
@@ -103,8 +132,8 @@ def table_rows(text):
     return rows
 
 
-def test_every_judge_check_the_docs_quote_is_a_kept_run():
-    """Each rate in docs/judge.md and the README matches tests/judge_runs.jsonl."""
+def check_docs_table(doc):
+    """Each row of the table in docs/judge.md matches its kept run."""
     columns = {
         "TPR": "tpr",
         "Dev TPR": "tpr",
@@ -113,7 +142,6 @@ def test_every_judge_check_the_docs_quote_is_a_kept_run():
         "Seconds a verdict": "seconds",
         "Memory (GB)": "memory_gb",
     }
-    doc = (config.PROJECT_ROOT / "docs" / "judge.md").read_text()
     rows = table_rows(doc)
     assert len(rows) == 9
     for row in rows:
@@ -121,16 +149,10 @@ def test_every_judge_check_the_docs_quote_is_a_kept_run():
         for header, field in columns.items():
             if header in row:
                 assert float(row[header]) == run[field], (row["Run"], header)
-    test = [
-        r for r in RUNS if r["test_answers"] == "rewritten" and r["judge"] == "base"
-    ]
-    (judge_test,) = test
-    stated = re.search(r"rewritten answers, TPR (\S+) and TNR (\S+)\.", doc)
-    assert (float(stated[1]), float(stated[2])) == (
-        judge_test["tpr"],
-        judge_test["tnr"],
-    )
-    readme = (config.PROJECT_ROOT / "README.md").read_text()
+
+
+def check_readme(readme, judge_test):
+    """The README's printed check and corrected rates match the kept test run."""
     printed = re.findall(
         r"judge check on test: TPR (\S+) on \d+ passes, TNR (\S+) on \d+ fails, "
         r"(\S+) seconds a verdict, memory (\S+) GB, run (\w+)",
@@ -148,6 +170,19 @@ def test_every_judge_check_the_docs_quote_is_a_kept_run():
     assert corrected
     for tpr, tnr in corrected:
         assert (float(tpr), float(tnr)) == (judge_test["tpr"], judge_test["tnr"])
+
+
+def test_every_judge_check_the_docs_quote_is_a_kept_run():
+    """Each rate in docs/judge.md and the README matches tests/judge_runs.jsonl."""
+    doc = (config.PROJECT_ROOT / "docs" / "judge.md").read_text()
+    check_docs_table(doc)
+    judge_test = kept_base_run_on_rewritten_test_answers()
+    stated = re.search(r"rewritten answers, TPR (\S+) and TNR (\S+)\.", doc)
+    assert (float(stated[1]), float(stated[2])) == (
+        judge_test["tpr"],
+        judge_test["tnr"],
+    )
+    check_readme((config.PROJECT_ROOT / "README.md").read_text(), judge_test)
 
 
 def test_the_rates_count_a_missing_verdict_as_a_disagreement():
@@ -180,40 +215,35 @@ def local_mlflow(tmp_path):
     mlflow.set_tracking_uri(before)
 
 
+def scripted_evaluate(data, scorers):
+    """A judge that passes every answer naming a weekday, in the form `mlflow.genai.evaluate` returns."""
+    rows = [
+        {
+            "case_id/value": row["expectations"]["case_id"],
+            f"{config.JUDGE_NAME}/value": _names_a_weekday(row["outputs"]),
+            f"{config.JUDGE_NAME}/rationale": "scripted",
+        }
+        for row in data
+    ]
+    return SimpleNamespace(result_df=pd.DataFrame(rows))
+
+
+def scripted_disagreements(cases):
+    """The ids of the cases whose label differs from the scripted judge's verdict."""
+    ids = []
+    for case_id, case in cases.items():
+        if _names_a_weekday(case["answer"]) is not case["label"]:
+            ids.append(case_id)
+    return ids
+
+
 def test_a_check_logs_every_disagreement_with_the_rationale(local_mlflow, monkeypatch):
     """A scripted judge that passes every answer naming a weekday stands in for the model."""
-    weekdays = (
-        "Monday",
-        "Tuesday",
-        "Wednesday",
-        "Thursday",
-        "Friday",
-        "Saturday",
-        "Sunday",
-    )
-
-    def scripted_evaluate(data, scorers):
-        rows = [
-            {
-                "case_id/value": row["expectations"]["case_id"],
-                f"{evaluation.JUDGE_NAME}/value": any(
-                    d in row["outputs"] for d in weekdays
-                ),
-                f"{evaluation.JUDGE_NAME}/rationale": "scripted",
-            }
-            for row in data
-        ]
-        return SimpleNamespace(result_df=pd.DataFrame(rows))
-
     monkeypatch.setattr(mlflow.genai, "evaluate", scripted_evaluate)
     monkeypatch.setattr(config, "JUDGE_EXPERIMENT", "judge-test")
     found = judge_check.check("train", "scripted", judge=object())
-    cases = {case["id"]: case for case in evaluation.labelled_cases("train")}
-    expected = [
-        case_id
-        for case_id, case in cases.items()
-        if any(d in case["answer"] for d in weekdays) is not case["label"]
-    ]
+    cases = {case["id"]: case for case in judge.labelled_cases("train")}
+    expected = scripted_disagreements(cases)
     assert [v.case_id for v in found.disagreements] == expected
     logged = mlflow.artifacts.load_dict(f"runs:/{found.run_id}/disagreements.json")
     assert [item["case_id"] for item in logged["disagreements"]] == expected
@@ -221,7 +251,25 @@ def test_a_check_logs_every_disagreement_with_the_rationale(local_mlflow, monkey
     run = mlflow.get_run(found.run_id)
     assert run.data.tags["airq.split"] == "train"
     assert run.data.metrics["tpr"] == found.rates.tpr
-    assert run.data.params["test_size"] == str(len(evaluation.labelled_cases("test")))
+    assert run.data.params["test_size"] == str(len(judge.labelled_cases("test")))
+
+
+def assessment_value(assessments, name):
+    """The value of the assessment with this name."""
+    for assessment in assessments:
+        if assessment.name == name:
+            return assessment.value
+    raise LookupError(name)
+
+
+def human_labels(assessments):
+    """The judge-named assessments that a person logged."""
+    found = []
+    for assessment in assessments:
+        is_judge = assessment.name == config.JUDGE_NAME
+        if is_judge and assessment.source.source_type == "HUMAN":
+            found.append(assessment)
+    return found
 
 
 def test_the_labels_go_on_the_traces_once_however_often_align_runs(
@@ -229,7 +277,7 @@ def test_the_labels_go_on_the_traces_once_however_often_align_runs(
 ):
     """A scorer that passes every answer stands in for the judge in a real evaluate run."""
 
-    @mlflow.genai.scorer(name=evaluation.JUDGE_NAME)
+    @mlflow.genai.scorer(name=config.JUDGE_NAME)
     def passes_all(outputs) -> bool:
         return True
 
@@ -237,16 +285,12 @@ def test_the_labels_go_on_the_traces_once_however_often_align_runs(
     found = judge_check.check("train", "scripted", judge=passes_all)
     judge_check.label_traces(found.run_id)
     traces = judge_check.label_traces(found.run_id)
-    labels = {case["id"]: case["label"] for case in evaluation.labelled_cases("train")}
+    labels = {case["id"]: case["label"] for case in judge.labelled_cases("train")}
     assert len(traces) == len(labels)
     for trace in traces:
         assessments = trace.info.assessments
-        case_id = next(a.value for a in assessments if a.name == "case_id")
-        human = [
-            a
-            for a in assessments
-            if a.name == evaluation.JUDGE_NAME and a.source.source_type == "HUMAN"
-        ]
+        case_id = assessment_value(assessments, "case_id")
+        human = human_labels(assessments)
         assert [a.value for a in human] == [labels[case_id]], case_id
 
 

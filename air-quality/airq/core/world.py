@@ -15,19 +15,19 @@ from functools import lru_cache
 import numpy as np
 
 HOURS = np.arange(24)
-WET_MM = 0.1  # An hour counts as wet when it rains more than this many millimetres.
+_WET_MM = 0.1  # An hour counts as wet when it rains more than this many millimetres.
 
 # The standard deviation of the PM2.5 that nothing explains: one value for each day and one for
 # each hour. The daily mean carries the first fully and the second divided by sqrt(24).
-DAY_NOISE = 1.0
-HOUR_NOISE = 2.0
-WEEKDAY_EFFECT = (
+_DAY_NOISE = 1.0
+_HOUR_NOISE = 2.0
+_WEEKDAY_EFFECT = (
     3.0  # Weekdays add this many micrograms per cubic metre, weekends remove it.
 )
 
 
 @dataclass(frozen=True)
-class Hours:
+class _Hours:
     """Weather for the 24 hours of one day: temperature in degrees Celsius, wind in metres a second, rain in millimetres."""
 
     temperature: np.ndarray
@@ -35,18 +35,37 @@ class Hours:
     precipitation: np.ndarray
 
     def wet_hours(self) -> int:
-        """Counts the hours of the day that rain more than `WET_MM`."""
-        return int((self.precipitation > WET_MM).sum())
+        """Counts the hours of the day that rain more than `_WET_MM`.
+
+        Returns:
+            The number of wet hours, from 0 to 24.
+        """
+        return int((self.precipitation > _WET_MM).sum())
 
 
 def is_weekend(day: date) -> bool:
-    """Returns whether the day is a Saturday or a Sunday."""
+    """Returns whether the day is a Saturday or a Sunday.
+
+    Args:
+        day: The day to test.
+
+    Returns:
+        True for a Saturday or a Sunday.
+    """
     return day.weekday() >= 5
 
 
 @lru_cache(maxsize=4096)
-def true_weather(seed: int, day: date) -> Hours:
-    """Returns the weather that happened on a day, the same for every call with the same seed."""
+def true_weather(seed: int, day: date) -> _Hours:
+    """Returns the weather that happened on a day, the same for every call with the same seed.
+
+    Args:
+        seed: The seed of the world.
+        day: The day.
+
+    Returns:
+        The 24 hours of temperature, wind and rain.
+    """
     rng = np.random.default_rng([seed, day.toordinal(), 1])
     season = 5 * math.cos(2 * math.pi * (day.timetuple().tm_yday - 15) / 365.25)
     mean_temperature = 18 + season + rng.normal(0, 2.0)
@@ -58,7 +77,7 @@ def true_weather(seed: int, day: date) -> Hours:
     precipitation = np.zeros(24)
     if rainy:
         precipitation[start : start + length] = rain
-    return Hours(
+    return _Hours(
         temperature=np.round(
             mean_temperature + 4 * np.sin(2 * np.pi * (HOURS - 9) / 24), 2
         ),
@@ -70,10 +89,18 @@ def true_weather(seed: int, day: date) -> Hours:
 
 
 @lru_cache(maxsize=4096)
-def forecast_weather(seed: int, day: date, lead_days: int) -> Hours:
+def forecast_weather(seed: int, day: date, lead_days: int) -> _Hours:
     """Returns the forecast for a day issued `lead_days` days before it.
 
     A forecast is the true weather plus an error whose size grows with the lead.
+
+    Args:
+        seed: The seed of the world.
+        day: The day the forecast is for.
+        lead_days: How many days before `day` the forecast was issued.
+
+    Returns:
+        The forecast of the 24 hours.
     """
     truth = true_weather(seed, day)
     rng = np.random.default_rng([seed, day.toordinal(), lead_days, 3])
@@ -83,7 +110,7 @@ def forecast_weather(seed: int, day: date, lead_days: int) -> Hours:
         + rng.normal(0, 0.3, 24)
     )
     wind = truth.wind + rng.normal(0, 0.2 + 0.3 * lead_days) + rng.normal(0, 0.2, 24)
-    wet = truth.precipitation > WET_MM
+    wet = truth.precipitation > _WET_MM
     missed = rng.random(24) < 0.04 * lead_days
     false_alarm = rng.random(24) < 0.015 * lead_days
     amount = truth.precipitation * np.minimum(
@@ -92,7 +119,7 @@ def forecast_weather(seed: int, day: date, lead_days: int) -> Hours:
     precipitation = np.where(
         wet & ~missed, amount, np.where(~wet & false_alarm, 0.5, 0.0)
     )
-    return Hours(
+    return _Hours(
         temperature=np.round(temperature, 2),
         wind=np.round(np.maximum(wind, 0), 2),
         precipitation=np.round(precipitation, 2),
@@ -105,14 +132,21 @@ def pm25_hours(seed: int, day: date) -> np.ndarray:
 
     PM2.5 falls with wind and rain, rises a little with warmth and in the evening, and is higher
     on weekdays. The last two terms are noise that no model can predict.
+
+    Args:
+        seed: The seed of the world.
+        day: The day.
+
+    Returns:
+        An array of 24 readings, none below 1.
     """
     weather = true_weather(seed, day)
     rng = np.random.default_rng([seed, day.toordinal(), 2])
-    day_noise = rng.normal(0, DAY_NOISE)
-    hour_noise = rng.normal(0, HOUR_NOISE, 24)
-    weekday = -WEEKDAY_EFFECT if is_weekend(day) else WEEKDAY_EFFECT
+    day_noise = rng.normal(0, _DAY_NOISE)
+    hour_noise = rng.normal(0, _HOUR_NOISE, 24)
+    weekday = -_WEEKDAY_EFFECT if is_weekend(day) else _WEEKDAY_EFFECT
     evening = 3 * np.exp(-(((HOURS - 19) / 2.5) ** 2))
-    wet = (weather.precipitation > WET_MM).astype(float)
+    wet = (weather.precipitation > _WET_MM).astype(float)
     level = (
         14
         + weekday
@@ -125,7 +159,15 @@ def pm25_hours(seed: int, day: date) -> np.ndarray:
 
 
 def daily_pm25(seed: int, day: date) -> float:
-    """Returns the mean PM2.5 of a day, from its 24 hourly readings."""
+    """Returns the mean PM2.5 of a day, from its 24 hourly readings.
+
+    Args:
+        seed: The seed of the world.
+        day: The day.
+
+    Returns:
+        The mean in micrograms per cubic metre, rounded to two decimals.
+    """
     return round(float(pm25_hours(seed, day).mean()), 2)
 
 
@@ -134,6 +176,9 @@ def noise_floor_mae() -> float:
 
     The daily mean carries the day's noise and the mean of 24 hourly noises. A normal error with
     standard deviation s has a mean absolute value of s * sqrt(2 / pi).
+
+    Returns:
+        The error in micrograms per cubic metre.
     """
-    deviation = math.sqrt(DAY_NOISE**2 + HOUR_NOISE**2 / 24)
+    deviation = math.sqrt(_DAY_NOISE**2 + _HOUR_NOISE**2 / 24)
     return deviation * math.sqrt(2 / math.pi)

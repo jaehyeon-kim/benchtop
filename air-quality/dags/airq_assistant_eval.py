@@ -27,13 +27,13 @@ with DAG(
         It skips, rather than fails, before the prompt and the dataset exist, as when the ML side
         runs in Airflow from an empty stack.
         """
-        from airq.app import evaluation, prompts
+        from airq.app import evaluation, prompts, questions
 
         try:
             version = int(prompts.load().version)
         except LookupError as error:
             raise AirflowSkipException(str(error)) from error
-        if not evaluation.dataset_dates():
+        if not questions.dataset_dates():
             raise AirflowSkipException(
                 "No evaluation dataset: run python -m airq.app.evaluation build first"
             )

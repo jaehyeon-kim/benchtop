@@ -1,6 +1,6 @@
 # Judge
 
-The judge `names_day_and_value` checks one thing code cannot: that every PM2.5 value in an answer is stated with the day it is for. "Saturday's 13.3" passes, and "13.3, a little higher" fails. This page says how the judge was checked against labelled answers, how its prompt was improved, and how its pass rate is corrected. The code is `judge` in `airq/app/evaluation.py` and `airq/app/judge_check.py`.
+The judge `names_day_and_value` checks one thing code cannot: that every PM2.5 value in an answer is stated with the day it is for. "Saturday's 13.3" passes, and "13.3, a little higher" fails. This page says how the judge was checked against labelled answers, how its prompt was improved, and how its pass rate is corrected. The code is `judge` in `airq/app/judge.py` and `airq/app/judge_check.py`.
 
 ## Labelled answers
 

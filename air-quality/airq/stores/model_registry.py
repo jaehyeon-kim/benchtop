@@ -14,8 +14,7 @@ from mlflow import MlflowClient
 from airq.core import config
 from airq.stores import airflow
 
-ROLES = ("champion", "challenger")
-FEATURE_SET_TAG = "feature_set"
+_ROLES = ("champion", "challenger")
 
 
 @dataclass(frozen=True)
@@ -28,16 +27,24 @@ class Served:
 
 
 def client() -> MlflowClient:
-    """Returns an MLflow client for the stack's tracking server and registry."""
+    """Returns an MLflow client for the stack's tracking server and registry.
+
+    Returns:
+        The client.
+    """
     mlflow.set_tracking_uri(config.MLFLOW_URI)
     return MlflowClient(config.MLFLOW_URI, config.MLFLOW_URI)
 
 
 def versions() -> dict[str, int]:
-    """Returns the version number of each role that has one."""
+    """Returns the version number of each role that has one.
+
+    Returns:
+        The version number by role, `champion` and `challenger`.
+    """
     found: dict[str, int] = {}
     registry = client()
-    for role in ROLES:
+    for role in _ROLES:
         try:
             found[role] = int(
                 registry.get_model_version_by_alias(config.MODEL_NAME, role).version
@@ -48,17 +55,30 @@ def versions() -> dict[str, int]:
 
 
 def served() -> list[Served]:
-    """Returns every version that has a role, with the features it was trained on."""
+    """Returns every version that has a role, with the features it was trained on.
+
+    Returns:
+        One entry for each version that holds a role.
+
+    Raises:
+        KeyError: When a version has no `feature_set` tag.
+    """
     registry = client()
     result = []
     for role, version in versions().items():
         tags = registry.get_model_version(config.MODEL_NAME, str(version)).tags
-        result.append(Served(role, version, tuple(tags[FEATURE_SET_TAG].split(","))))
+        features = tuple(tags[config.FEATURE_SET_TAG].split(","))
+        result.append(Served(role, version, features))
     return result
 
 
 def set_alias(role: str, version: int) -> None:
-    """Points a role at a model version."""
+    """Points a role at a model version.
+
+    Args:
+        role: `champion` or `challenger`.
+        version: The model version number.
+    """
     client().set_registered_model_alias(config.MODEL_NAME, role, str(version))
 
 

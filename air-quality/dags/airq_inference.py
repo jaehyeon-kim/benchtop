@@ -28,7 +28,7 @@ with DAG(
     @task
     def forecast() -> int:
         """Forecasts as of the latest measured day, and as of the evaluation dates after a model change."""
-        from airq.app import evaluation, reports
+        from airq.app import questions, reports
         from airq.inference import infer
         from airq.stores import model_registry
 
@@ -38,7 +38,7 @@ with DAG(
             )
         also = []
         if _after_model_change():
-            also = [day - timedelta(days=1) for day in evaluation.dataset_dates()]
+            also = [day - timedelta(days=1) for day in questions.dataset_dates()]
         return len(infer.run(reports.latest_as_of(), also=also))
 
     @task(outlets=[Asset(config.ASSET_FORECASTS)])

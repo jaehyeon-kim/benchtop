@@ -19,7 +19,6 @@ gone is skipped, so running it twice is safe.
 
 import argparse
 import time
-from collections.abc import Callable
 
 import mlflow
 import requests
@@ -32,33 +31,14 @@ from sqlalchemy import delete
 from airq.core import config
 from airq.stores import airflow, feature_store, iceberg, s3
 
-STALE_SECONDS = 120  # how long Airflow may take to notice that a DAG's file is gone
-DAG_IDS = ["airq_features", "airq_training", "airq_inference", "airq_assistant_eval"]
+_STALE_SECONDS = 120  # how long Airflow may take to notice that a DAG's file is gone
 
 
-def delete_prefix(
-    bucket: str, prefix: str, only: Callable[[str], bool] | None = None
-) -> int:
-    """Deletes the objects under a prefix and returns how many it deleted.
-
-    Args:
-        bucket: The bucket.
-        prefix: The prefix whose objects are deleted.
-        only: When given, only the keys it returns True for are deleted.
-    """
-    client = s3.client()
-    count = 0
-    for page in client.get_paginator("list_objects_v2").paginate(
-        Bucket=bucket, Prefix=prefix
-    ):
-        keys = [
-            {"Key": item["Key"]}
-            for item in page.get("Contents", [])
-            if only is None or only(item["Key"])
-        ]
-        if keys:
-            client.delete_objects(Bucket=bucket, Delete={"Objects": keys})
-            count += len(keys)
+def _delete_prefix(bucket_name: str, prefix: str) -> int:
+    """Deletes the objects under a prefix and returns how many it deleted."""
+    objects = s3.bucket(bucket_name).objects.filter(Prefix=prefix)
+    count = len(list(objects))
+    objects.delete()
     return count
 
 
@@ -67,10 +47,13 @@ def remove_airflow() -> None:
 
     A DAG whose file still exists would be listed again, so the files go first. Only this
     project's files are deleted; other projects' files under the DAG prefix stay.
+
+    Raises:
+        requests.HTTPError: When Airflow refuses to delete a DAG.
     """
-    files = delete_prefix(
-        config.DAG_BUCKET, f"{config.DAG_PREFIX}/", only=s3.is_project_key
-    )
+    files = 0
+    for prefix in config.DAG_PROJECT_PREFIXES:
+        files += _delete_prefix(config.DAG_BUCKET, prefix)
     try:
         headers = airflow.headers()
     except requests.ConnectionError:
@@ -79,16 +62,16 @@ def remove_airflow() -> None:
         )
         return
     deleted = 0
-    for dag_id in DAG_IDS:
+    for dag_id in config.DAG_IDS:
         url = f"{config.AIRFLOW_URL}/api/v2/dags/{dag_id}"
-        deadline = time.monotonic() + STALE_SECONDS
+        deadline = time.monotonic() + _STALE_SECONDS
         while True:
-            reply = requests.get(url, headers=headers, timeout=airflow.TIMEOUT)
+            reply = requests.get(url, headers=headers, timeout=config.AIRFLOW_TIMEOUT)
             if reply.status_code == 404:
                 break
             if reply.json().get("is_stale") or time.monotonic() > deadline:
                 requests.delete(
-                    url, headers=headers, timeout=airflow.TIMEOUT
+                    url, headers=headers, timeout=config.AIRFLOW_TIMEOUT
                 ).raise_for_status()
                 deleted += 1
                 break
@@ -96,7 +79,7 @@ def remove_airflow() -> None:
     print(f"Airflow: deleted {files} DAG files and {deleted} DAGs with their runs")
 
 
-def remove_mlflow() -> None:
+def _remove_mlflow() -> None:
     """Deletes the model, the prompt, the dataset, and the contents of both experiments."""
     mlflow.set_tracking_uri(config.MLFLOW_URI)
     client = MlflowClient()
@@ -130,12 +113,12 @@ def remove_mlflow() -> None:
         for run in mlflow.search_runs(ids, output_format="list"):
             client.delete_run(run.info.run_id)
             runs += 1
-        files += delete_prefix("mlflow", f"{experiment.experiment_id}/")
+        files += _delete_prefix(config.MLFLOW_BUCKET, f"{experiment.experiment_id}/")
     deleted += [f"{runs} runs", f"{traces} traces", f"{files} files"]
     print(f"MLflow: deleted {', '.join(deleted)}")
 
 
-def remove_feast() -> None:
+def _remove_feast() -> None:
     """Deletes the project, and the views' version history, which `delete_project` leaves."""
     store = feature_store.get_store()
     found = True
@@ -150,26 +133,23 @@ def remove_feast() -> None:
                 feature_view_version_history.c.project_id == config.FEAST_PROJECT
             )
         )
-    print(
-        f"Feast: deleted the project {config.FEAST_PROJECT}"
-        if found
-        else f"Feast: no project {config.FEAST_PROJECT} to delete"
-    )
+    if found:
+        print(f"Feast: deleted the project {config.FEAST_PROJECT}")
+    else:
+        print(f"Feast: no project {config.FEAST_PROJECT} to delete")
 
 
-def remove_iceberg() -> None:
+def _remove_iceberg() -> None:
     """Drops every table in the namespace and the namespace, then deletes their files."""
     catalog = iceberg.get_catalog()
-    tables = (
-        catalog.list_tables(config.NAMESPACE)
-        if catalog.namespace_exists(config.NAMESPACE)
-        else []
-    )
+    tables: list = []
+    if catalog.namespace_exists(config.NAMESPACE):
+        tables = catalog.list_tables(config.NAMESPACE)
     for identifier in tables:
         catalog.drop_table(identifier)
     if catalog.namespace_exists(config.NAMESPACE):
         catalog.drop_namespace(config.NAMESPACE)
-    files = delete_prefix("warehouse", f"{config.NAMESPACE}/")
+    files = _delete_prefix(config.WAREHOUSE_BUCKET, f"{config.NAMESPACE}/")
     print(f"Iceberg: dropped {len(tables)} tables and deleted {files} files")
 
 
@@ -179,9 +159,9 @@ def main() -> None:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     ).parse_args()
     remove_airflow()
-    remove_mlflow()
-    remove_feast()
-    remove_iceberg()
+    _remove_mlflow()
+    _remove_feast()
+    _remove_iceberg()
 
 
 if __name__ == "__main__":

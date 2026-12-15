@@ -1,0 +1,116 @@
+"""The judge of the evaluation: its rule, its examples from the labelled answers, and the MLflow judge.
+
+`judge_labels.json` holds answers with a pass or fail label known by construction. `judge_check.py`
+checks the judge against them.
+"""
+
+import json
+from pathlib import Path
+from typing import Any
+
+from mlflow.genai.judges import make_judge
+
+from airq.core import config
+
+_LABELS = Path(__file__).parent / "judge_labels.json"
+_RULE = """You check one rule in an answer about PM2.5 air quality: every PM2.5 value \
+in the answer is stated with the day it is for.
+
+- A PM2.5 value is a forecast or a measured level, or the difference between the levels of two days.
+- A day is a weekday (Friday), a date (2026-12-11 or December 11), or today, tomorrow, yesterday, \
+in 2 days or 3 days ago.
+- The day has to be written in the answer itself. A day named only in the question does not count.
+- The day can come before or after its value, in any wording: Friday's 10.1, on Monday it is 11.0, \
+10.1 on Friday and Tuesday: 9.6 all state the day.
+- Words that do not say which single day, such as soon, later or it, do not name a day.
+- A model's mean absolute error over the last 30 days is not the value of a day, so it needs no day.
+- An answer that states no PM2.5 value passes.
+
+Answer true when every value is stated with its day, and false when any value is not."""
+# Why a pass answer passes, for the kinds of question that need no day for every value.
+_PASS_REASONS = {
+    "model_error": "a model's error over 30 days needs no day",
+    "decline": "the answer states no value",
+}
+
+
+def labelled_cases(split: str | None = None) -> list[dict[str, Any]]:
+    """Returns the labelled answers of one split of `judge_labels.json`, or all of them.
+
+    Each case has an id, its split, the kind of question, the question, the answer, the label and,
+    for a fail answer, the fault planted in it.
+
+    Args:
+        split: `train`, `dev` or `test`; None for every split.
+
+    Returns:
+        The cases of the split, in the order of the file.
+    """
+    cases = json.loads(_LABELS.read_text())
+    if split is None:
+        return cases
+    selected = []
+    for case in cases:
+        if case["split"] == split:
+            selected.append(case)
+    return selected
+
+
+def _reason(case: dict[str, Any]) -> str:
+    """Returns why a labelled answer passes or fails, for the judge prompt's example."""
+    if not case["label"]:
+        return case["fault"]
+    return _PASS_REASONS.get(case["kind"], "every value has its day")
+
+
+def judge_examples() -> str:
+    """Returns the train split of the labelled answers, written as the judge prompt's examples.
+
+    Only train answers are examples, so dev and test measure the judge on answers it has not seen.
+
+    Returns:
+        One `Answer:` and `Verdict:` pair for each train answer, separated by blank lines.
+    """
+    examples = []
+    for case in labelled_cases("train"):
+        verdict = "true" if case["label"] else "false"
+        examples.append(
+            f"Answer: {case['answer']}\nVerdict: {verdict} ({_reason(case)})"
+        )
+    return "\n\n".join(examples)
+
+
+def judge(model: str = config.JUDGE_MODEL):
+    """Returns the judge that checks that every value in the answer comes with its day.
+
+    Args:
+        model: The judge's MLflow model name.
+
+    Returns:
+        The MLflow judge, named `config.JUDGE_NAME`.
+    """
+    return make_judge(
+        name=config.JUDGE_NAME,
+        instructions=(
+            f"{_RULE}\n\nExamples:\n\n{judge_examples()}\n\n"
+            "Question: {{ inputs }}\nAnswer: {{ outputs }}\n"
+            "In the rationale, list each PM2.5 value with the day the answer gives for it, "
+            "or 'no day', in under 50 words."
+        ),
+        model=model,
+        # MLflow sends the request to exactly this URL, so it is the full chat path. Without it
+        # MLflow uses localhost:11434, which Airflow's container cannot reach.
+        base_url=f"{config.OLLAMA_URL}/chat/completions",
+        feedback_value_type=bool,
+        # The verdict follows the listed values. With the verdict first, it contradicted its
+        # own rationale on dev answers.
+        generate_rationale_first=True,
+        # Thinking off: a verdict on one sentence took 29 seconds with thinking and 3 without.
+        # A bounded verdict: one judge call that never stops would hold the whole evaluation. A
+        # rationale that lists the values needs more than 300 tokens on a long answer.
+        inference_params={
+            "temperature": 0,
+            "reasoning_effort": "none",
+            "max_tokens": 800,
+        },
+    )

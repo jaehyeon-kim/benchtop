@@ -20,10 +20,9 @@ from judgy import estimate_success_rate
 from mlflow import MlflowClient
 from mlflow.entities import AssessmentSource, AssessmentSourceType
 
-from airq.app import evaluation
+from airq.app import judge as judge_module
 from airq.core import config
-
-SPLITS = ("train", "dev", "test")
+from airq.stores import ollama
 
 
 @dataclass(frozen=True)
@@ -45,12 +44,20 @@ class Verdict:
 
     @property
     def agrees(self) -> bool:
-        """Returns whether the judge gave the label."""
+        """Returns whether the judge gave the label.
+
+        Returns:
+            True when the verdict is the label. A missing verdict never agrees.
+        """
         return self.verdict is self.label
 
     @property
     def as_pass(self) -> int:
-        """Returns the verdict as 1 for pass and 0 for fail; a missing verdict is the wrong one."""
+        """Returns the verdict as 1 for pass and 0 for fail; a missing verdict is the wrong one.
+
+        Returns:
+            1 or 0.
+        """
         if self.verdict is None:
             return int(not self.label)
         return int(self.verdict)
@@ -79,7 +86,7 @@ class Check:
 
 
 @dataclass(frozen=True)
-class Corrected:
+class _Corrected:
     """A judge's pass rate corrected by its test rates, with a 95% interval."""
 
     raw: float
@@ -93,11 +100,22 @@ class Corrected:
 def rates(verdicts: list[Verdict]) -> Rates:
     """Returns the true positive and true negative rates of the verdicts, pass being positive.
 
+    Args:
+        verdicts: The judge's verdicts on labelled answers.
+
+    Returns:
+        The two rates, rounded to three decimals, with the number of pass and fail answers.
+
     Raises:
         ValueError: When the verdicts lack a pass or a fail label, so one rate is undefined.
     """
-    passes = [verdict for verdict in verdicts if verdict.label]
-    fails = [verdict for verdict in verdicts if not verdict.label]
+    passes = []
+    fails = []
+    for verdict in verdicts:
+        if verdict.label:
+            passes.append(verdict)
+        else:
+            fails.append(verdict)
     if not passes or not fails:
         raise ValueError("the verdicts need both pass and fail labels")
     return Rates(
@@ -126,8 +144,8 @@ def _verdicts(cases: list[dict], result_df) -> list[Verdict]:
     verdicts = []
     for case in cases:
         row = by_case.get(case["id"], {})
-        value = row.get(f"{evaluation.JUDGE_NAME}/value")
-        rationale = row.get(f"{evaluation.JUDGE_NAME}/rationale")
+        value = row.get(f"{config.JUDGE_NAME}/value")
+        rationale = row.get(f"{config.JUDGE_NAME}/rationale")
         verdicts.append(
             Verdict(
                 case_id=case["id"],
@@ -143,6 +161,41 @@ def _verdicts(cases: list[dict], result_df) -> list[Verdict]:
     return verdicts
 
 
+def _disagreements(verdicts: list[Verdict]) -> list[Verdict]:
+    """Returns the verdicts that differ from the label."""
+    wrong = []
+    for verdict in verdicts:
+        if not verdict.agrees:
+            wrong.append(verdict)
+    return wrong
+
+
+def _judge_memory_gb(model: str) -> float | None:
+    """Returns the memory Ollama holds for a local judge, then unloads it.
+
+    The judge is unloaded after the check, so the next model is measured on its own.
+    """
+    if not ollama.is_ollama(model):
+        return None
+    memory = ollama.memory_gb(model)
+    ollama.unload(model)
+    return memory
+
+
+def _log_results(
+    found: Rates, seconds: float, memory: float | None, verdicts: list[Verdict]
+) -> list[Verdict]:
+    """Logs the rates, the seconds, the memory, every verdict and every disagreement; returns the disagreements."""
+    metrics = {"tpr": found.tpr, "tnr": found.tnr, "seconds_per_verdict": seconds}
+    if memory is not None:
+        metrics["memory_gb"] = memory
+    mlflow.log_metrics(metrics)
+    wrong = _disagreements(verdicts)
+    mlflow.log_dict({"verdicts": [asdict(v) for v in verdicts]}, "verdicts.json")
+    mlflow.log_dict({"disagreements": [asdict(v) for v in wrong]}, "disagreements.json")
+    return wrong
+
+
 def check(
     split: str, model: str = config.JUDGE_MODEL, judge=None, kind: str = "base"
 ) -> Check:
@@ -156,44 +209,36 @@ def check(
     Args:
         split: `train`, `dev` or `test`.
         model: The judge's MLflow model name.
-        judge: The judge to check, by default `evaluation.judge(model)`.
+        judge: The judge to check, by default `judge.judge(model)`.
         kind: What the run's `airq.judge` tag records: `base` or `aligned`.
 
     Returns:
         The run id, the rates and the disagreements.
     """
-    cases = evaluation.labelled_cases(split)
-    judge = judge or evaluation.judge(model)
+    cases = judge_module.labelled_cases(split)
+    judge = judge or judge_module.judge(model)
     mlflow.set_experiment(config.JUDGE_EXPERIMENT)
     with mlflow.start_run(run_name=f"judge-check-{split}-{kind}-{model}") as run:
         mlflow.set_tags(
             {"airq.judge_model": model, "airq.split": split, "airq.judge": kind}
         )
         mlflow.log_params(
-            {f"{name}_size": len(evaluation.labelled_cases(name)) for name in SPLITS}
+            {
+                f"{name}_size": len(judge_module.labelled_cases(name))
+                for name in config.SPLITS
+            }
         )
         start = time.perf_counter()
         result = mlflow.genai.evaluate(data=_rows(cases), scorers=[judge])
         seconds = round((time.perf_counter() - start) / len(cases), 2)
         verdicts = _verdicts(cases, result.result_df)
         found = rates(verdicts)
-        memory = None
-        if model.startswith("ollama:"):
-            memory = evaluation.ollama_memory_gb(model)
-            evaluation.unload(model)
-        mlflow.log_metrics(
-            {"tpr": found.tpr, "tnr": found.tnr, "seconds_per_verdict": seconds}
-            | ({"memory_gb": memory} if memory is not None else {})
-        )
-        wrong = [verdict for verdict in verdicts if not verdict.agrees]
-        mlflow.log_dict({"verdicts": [asdict(v) for v in verdicts]}, "verdicts.json")
-        mlflow.log_dict(
-            {"disagreements": [asdict(v) for v in wrong]}, "disagreements.json"
-        )
+        memory = _judge_memory_gb(model)
+        wrong = _log_results(found, seconds, memory, verdicts)
     return Check(run.info.run_id, split, found, wrong, seconds, memory)
 
 
-def newest_check(
+def _newest_check(
     model: str = config.JUDGE_MODEL, split: str = "test", kind: str = "base"
 ) -> str | None:
     """Returns the newest judge-check run of a judge model on one split, or None."""
@@ -212,7 +257,12 @@ def newest_check(
     return runs[0].info.run_id if runs else None
 
 
-def judge_verdicts(run_id: str) -> list[bool]:
+def _is_judge_verdict(assessment) -> bool:
+    """Returns whether an assessment is the judge's verdict, leaving out a failed call."""
+    return assessment.name == config.JUDGE_NAME and isinstance(assessment.value, bool)
+
+
+def _judge_verdicts(run_id: str) -> list[bool]:
     """Returns the judge's verdicts on the answers of an evaluation run, leaving out failed calls."""
     experiment = mlflow.get_experiment_by_name(config.ASSISTANT_EXPERIMENT)
     traces = mlflow.search_traces(
@@ -221,20 +271,29 @@ def judge_verdicts(run_id: str) -> list[bool]:
         return_type="list",
         max_results=1000,
     )
-    return [
-        assessment.value
-        for trace in traces
-        for assessment in trace.info.assessments
-        if assessment.name == evaluation.JUDGE_NAME
-        and isinstance(assessment.value, bool)
-    ]
+    verdicts = []
+    for trace in traces:
+        for assessment in trace.info.assessments:
+            if _is_judge_verdict(assessment):
+                verdicts.append(assessment.value)
+    return verdicts
 
 
-def corrected(verdicts: list[bool], test: list[Verdict], test_run_id: str) -> Corrected:
+def corrected(
+    verdicts: list[bool], test: list[Verdict], test_run_id: str
+) -> _Corrected:
     """Returns the pass rate of the verdicts corrected by the judge's test verdicts, with judgy.
 
     judgy applies the Rogan-Gladen correction, (raw + TNR - 1) / (TPR + TNR - 1), and resamples
     the test verdicts for a 95% interval.
+
+    Args:
+        verdicts: The judge's verdicts on the answers of an evaluation run.
+        test: The judge's verdicts on the labelled test answers.
+        test_run_id: The judge-check run that the test verdicts come from.
+
+    Returns:
+        The raw pass rate, the corrected rate and its interval.
 
     Raises:
         ValueError: When the judge is no better than chance on test (TPR + TNR at most 1).
@@ -244,7 +303,7 @@ def corrected(verdicts: list[bool], test: list[Verdict], test_run_id: str) -> Co
         test_preds=[v.as_pass for v in test],
         unlabeled_preds=[int(verdict) for verdict in verdicts],
     )
-    return Corrected(
+    return _Corrected(
         raw=round(sum(verdicts) / len(verdicts), 3),
         rate=round(rate, 3),
         low=round(low, 3),
@@ -259,28 +318,39 @@ def correction_line(run_id: str, model: str = config.JUDGE_MODEL) -> str | None:
 
     The rates are those of the newest judge-check run on test for the judge model. It is None when
     the run has no judge verdicts, as after `--no-judge`.
+
+    Args:
+        run_id: The evaluation run.
+        model: The judge's MLflow model name.
+
+    Returns:
+        The line, or None when the run has no judge verdicts.
     """
-    verdicts = judge_verdicts(run_id)
+    verdicts = _judge_verdicts(run_id)
     if not verdicts:
         return None
-    test_run = newest_check(model)
+    test_run = _newest_check(model)
     if test_run is None:
         return (
-            f"{evaluation.JUDGE_NAME} is not corrected: the judge has no check on test yet, "
+            f"{config.JUDGE_NAME} is not corrected: the judge has no check on test yet, "
             "see judge-check"
         )
     stored = mlflow.artifacts.load_dict(f"runs:/{test_run}/verdicts.json")["verdicts"]
     test = [Verdict(**item) for item in stored]
     found, test_rates = corrected(verdicts, test, test_run), rates(test)
     return (
-        f"{evaluation.JUDGE_NAME} corrected for the judge's test rates "
+        f"{config.JUDGE_NAME} corrected for the judge's test rates "
         f"(TPR {test_rates.tpr}, TNR {test_rates.tnr}): {found.rate}, "
         f"95% interval {found.low} to {found.high}, from {found.raw} on {found.answers} answers"
     )
 
 
 def print_check(found: Check) -> None:
-    """Prints a check's rates and every disagreement with the judge's rationale."""
+    """Prints a check's rates and every disagreement with the judge's rationale.
+
+    Args:
+        found: The result of `check`.
+    """
     memory = f"memory {found.memory_gb} GB, " if found.memory_gb is not None else ""
     print(
         f"judge check on {found.split}: TPR {found.rates.tpr} on {found.rates.passes} passes, "
@@ -302,11 +372,35 @@ def print_check(found: Check) -> None:
         )
 
 
+def _is_label_from_file(assessment, source: AssessmentSource) -> bool:
+    """Returns whether an assessment is the judge's label that `label_traces` logged from the file."""
+    return (
+        assessment.name == config.JUDGE_NAME
+        and assessment.source.source_type == AssessmentSourceType.HUMAN
+        and assessment.source.source_id == source.source_id
+    )
+
+
+def _label_of(trace) -> bool:
+    """Returns the label that the evaluation logged on a trace as the `label` expectation.
+
+    Raises:
+        LookupError: When the trace has no `label` assessment.
+    """
+    for assessment in trace.info.assessments:
+        if assessment.name == "label":
+            return assessment.value
+    raise LookupError(f"trace {trace.info.trace_id} has no label")
+
+
 def label_traces(run_id: str) -> list:
     """Logs each case's label on its trace of a judge-check run, as a person's feedback.
 
     The feedback has the judge's name, which is what `align()` reads. A trace that already has
     the label from an earlier `--align` is left as it is, so no trace carries the label twice.
+
+    Args:
+        run_id: The judge-check run whose traces get the labels.
 
     Returns:
         The run's traces with their spans, each carrying the label.
@@ -322,19 +416,12 @@ def label_traces(run_id: str) -> list:
         source_type=AssessmentSourceType.HUMAN, source_id="judge_labels.json"
     )
     for trace in traces:
-        labelled = any(
-            a.name == evaluation.JUDGE_NAME
-            and a.source.source_type == AssessmentSourceType.HUMAN
-            and a.source.source_id == source.source_id
-            for a in trace.info.assessments
-        )
-        if labelled:
+        if any(_is_label_from_file(a, source) for a in trace.info.assessments):
             continue
-        label = next(a.value for a in trace.info.assessments if a.name == "label")
         mlflow.log_feedback(
             trace_id=trace.info.trace_id,
-            name=evaluation.JUDGE_NAME,
-            value=label,
+            name=config.JUDGE_NAME,
+            value=_label_of(trace),
             source=source,
             rationale="label known by construction",
         )
@@ -354,6 +441,13 @@ def align(
 
     It takes the traces of the newest check on dev, or checks the judge on dev when there is
     none, then logs each dev label on its trace as a person's feedback and runs `align()` once.
+
+    Args:
+        model: The judge's MLflow model name.
+        embedding_model: The embedding model that MemAlign uses to find similar labelled answers.
+
+    Returns:
+        The aligned judge.
     """
     import dspy
     import litellm
@@ -363,9 +457,12 @@ def align(
 
     # MemAlign builds its guideline writer from the model name alone, with thinking on, which
     # spends the reply on thinking. This builds the same model with thinking off.
-    utils.construct_dspy_lm = lambda uri: dspy.LM(
-        model=convert_mlflow_uri_to_litellm(uri), reasoning_effort="none"
-    )
+    def construct_lm_without_thinking(uri):
+        return dspy.LM(
+            model=convert_mlflow_uri_to_litellm(uri), reasoning_effort="none"
+        )
+
+    utils.construct_dspy_lm = construct_lm_without_thinking
     # MemAlign packs examples up to the model's input limit, which it reads from LiteLLM. LiteLLM
     # does not know Ollama models and assumes 128000 tokens, so the prompt would overflow the
     # server's context of 8192 tokens. Registering the real limit makes MemAlign batch them.
@@ -378,7 +475,7 @@ def align(
             }
         }
     )
-    dev_run = newest_check(model, "dev") or check("dev", model).run_id
+    dev_run = _newest_check(model, "dev") or check("dev", model).run_id
     traces = label_traces(dev_run)
     optimizer = MemAlignOptimizer(reflection_lm=model, embedding_model=embedding_model)
-    return evaluation.judge(model).align(traces, optimizer=optimizer)
+    return judge_module.judge(model).align(traces, optimizer=optimizer)

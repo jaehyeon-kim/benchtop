@@ -15,7 +15,7 @@ from mlflow.exceptions import MlflowException
 
 from airq.core import config
 
-V1_TEMPLATE = """You are the air quality assistant for station syd-01. Today is {{weekday}} {{today}}.
+_V1_TEMPLATE = """You are the air quality assistant for station syd-01. Today is {{weekday}} {{today}}.
 Answer questions about PM2.5 in micrograms per cubic metre, using only your tools:
 get_forecast and compare_forecast for the days ahead, get_observed for measured days, and get_model_error for the models.
 Pass days as the user wrote them, such as "tomorrow" or "next Saturday".
@@ -24,8 +24,8 @@ Answer in one or two sentences that name each day and its value. If a tool says 
 # Written from the questions version 1 got wrong in the evaluation: a range asked for with one
 # day missing, a "which day" question answered from some of the days, and a question about the
 # models answered with "I cannot determine".
-V2_TEMPLATE = (
-    V1_TEMPLATE
+_V2_TEMPLATE = (
+    _V1_TEMPLATE
     + """
 Rules:
 1. A tool takes one entry for each day. For "tomorrow and the next two days", call get_forecast once with the days ["tomorrow", "in 2 days", "in 3 days"]. For "the next four days", pass four days.
@@ -39,7 +39,7 @@ def _uri(alias: str) -> str:
     return f"prompts:/{config.PROMPT_NAME}@{alias}"
 
 
-def versions() -> list[PromptVersion]:
+def _versions() -> list[PromptVersion]:
     """Returns every registered version of the prompt, oldest first, or none when it is not registered."""
     try:
         found = list(MlflowClient().search_prompt_versions(config.PROMPT_NAME))
@@ -50,6 +50,12 @@ def versions() -> list[PromptVersion]:
 
 def load(alias: str = config.PROMPT_ALIAS) -> PromptVersion:
     """Loads the prompt version an alias points at.
+
+    Args:
+        alias: The alias, `production` by default.
+
+    Returns:
+        The prompt version.
 
     Raises:
         LookupError: When the prompt is not registered, so `register` has to run first.
@@ -62,13 +68,13 @@ def load(alias: str = config.PROMPT_ALIAS) -> PromptVersion:
         ) from error
 
 
-def register() -> PromptVersion:
+def _register() -> PromptVersion:
     """Registers version 1 and points `production` at it. Does nothing when a version exists."""
-    existing = versions()
+    existing = _versions()
     if existing:
         return existing[0]
     created = mlflow.genai.register_prompt(
-        config.PROMPT_NAME, V1_TEMPLATE, commit_message="First version"
+        config.PROMPT_NAME, _V1_TEMPLATE, commit_message="First version"
     )
     mlflow.genai.set_prompt_alias(
         config.PROMPT_NAME, config.PROMPT_ALIAS, created.version
@@ -76,28 +82,32 @@ def register() -> PromptVersion:
     return created
 
 
-def register_v2() -> PromptVersion:
+def _register_v2() -> PromptVersion:
     """Registers version 2, which adds the rules. Does nothing when the newest version is this text.
 
     Raises:
         LookupError: When version 1 is not registered.
     """
-    existing = versions()
+    existing = _versions()
     if not existing:
         raise LookupError(
             "The prompt is not registered: run python -m airq.app.prompts register first"
         )
-    if existing[-1].template == V2_TEMPLATE:
+    if existing[-1].template == _V2_TEMPLATE:
         return existing[-1]
     return mlflow.genai.register_prompt(
         config.PROMPT_NAME,
-        V2_TEMPLATE,
+        _V2_TEMPLATE,
         commit_message="Rules for ranges, which-day questions and model errors",
     )
 
 
 def set_production(version: int) -> None:
-    """Points the `production` alias at a prompt version."""
+    """Points the `production` alias at a prompt version.
+
+    Args:
+        version: The prompt version number.
+    """
     mlflow.genai.set_prompt_alias(config.PROMPT_NAME, config.PROMPT_ALIAS, version)
 
 
@@ -114,16 +124,16 @@ def main() -> None:
     mlflow.set_tracking_uri(config.MLFLOW_URI)
     if args.command == "register":
         print(
-            f"prompt version {register().version} registered, production points at it"
+            f"prompt version {_register().version} registered, production points at it"
         )
     elif args.command == "register-v2":
-        print(f"prompt version {register_v2().version} holds the rules")
+        print(f"prompt version {_register_v2().version} holds the rules")
     elif args.command == "production":
         set_production(args.version)
         print(f"production points at prompt version {args.version}")
     else:
         live = load().version
-        for item in versions():
+        for item in _versions():
             marker = f" ({config.PROMPT_ALIAS})" if item.version == live else ""
             print(f"version {item.version}{marker}")
 

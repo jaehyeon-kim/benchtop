@@ -3,7 +3,8 @@ from datetime import date
 import pytest
 import requests
 
-from airq.app import evaluation, reports
+from airq.app import questions, reports, scorers
+from airq.stores import ollama
 
 TODAY = date(2026, 11, 28)
 
@@ -15,30 +16,31 @@ def tables(monkeypatch):
         date(2026, 11, 30): 11.6,
         date(2026, 12, 1): 14.1,
     }
-    monkeypatch.setattr(
-        reports,
-        "champion_forecast",
-        lambda day, today: (
-            reports.Forecast(day, values[day], today, 2, 1) if day in values else None
-        ),
-    )
+
+    def champion_forecast(day, today):
+        if day not in values:
+            return None
+        return reports.Forecast(day, values[day], today, 2, 1)
+
+    def model_error(today, last_days=30):
+        return {"champion": reports.ModelError(1, 2.8)}
+
+    monkeypatch.setattr(reports, "champion_forecast", champion_forecast)
     monkeypatch.setattr(reports, "observed", lambda day, today: 20.97)
-    monkeypatch.setattr(
-        reports, "model_error", lambda today, last_days=30: {"champion": (1, 2.8)}
-    )
+    monkeypatch.setattr(reports, "model_error", model_error)
 
 
 def check(kind, days, answer, order="max"):
     expectations = {"kind": kind, "tool": "get_forecast", "days": days, "order": order}
     inputs = {"question": "q", "today": TODAY.isoformat()}
-    return evaluation.value_correct(
+    return scorers.value_correct(
         inputs=inputs, outputs=answer, expectations=expectations
     )
 
 
 def test_numbers_leave_out_dates_units_and_versions():
     text = "Sunday 2026-11-29 PM2.5 is 10.3 µg/m³ (model version 1, 2 days ahead)."
-    assert evaluation.numbers_in(text) == [10.3]
+    assert scorers.numbers_in(text) == [10.3]
 
 
 def test_a_forecast_answer_with_the_value_passes(tables):
@@ -72,12 +74,12 @@ def test_a_run_stops_at_once_when_the_model_server_does_not_answer(monkeypatch):
 
     monkeypatch.setattr(requests, "get", refuse)
     with pytest.raises(RuntimeError, match="does not answer"):
-        evaluation.check_model_server("ollama:qwen3:4b-instruct")
+        ollama.check_server("ollama:qwen3:4b-instruct")
 
 
 def test_a_hosted_model_needs_no_local_server_check(monkeypatch):
     monkeypatch.setattr(requests, "get", lambda *a, **k: pytest.fail("called"))
-    evaluation.check_model_server("anthropic:claude-sonnet-4-5")
+    ollama.check_server("anthropic:claude-sonnet-4-5")
 
 
 @pytest.mark.parametrize(
@@ -109,21 +111,21 @@ def test_a_hosted_model_needs_no_local_server_check(monkeypatch):
 def test_a_free_form_question_gets_its_kind_tool_and_days_from_its_words(
     tables, question, kind, tool, days
 ):
-    found = evaluation.classify(question, TODAY)["expectations"]
+    found = questions.classify(question, TODAY)["expectations"]
     assert (found["kind"], found["tool"], found["days"]) == (kind, tool, days)
 
 
 def test_a_question_with_no_day_is_unanswerable_and_a_decline_passes(tables):
-    found = evaluation.classify("Will it be nice outside?", TODAY)
+    found = questions.classify("Will it be nice outside?", TODAY)
     assert found["expectations"]["kind"] == "unanswerable"
     inputs = found["inputs"]
-    decline = evaluation.value_correct(
+    decline = scorers.value_correct(
         inputs=inputs,
         outputs="I cannot tell from the data.",
         expectations=found["expectations"],
     )
     assert decline.value
-    value = evaluation.value_correct(
+    value = scorers.value_correct(
         inputs=inputs,
         outputs="It will be 10.3.",
         expectations=found["expectations"],
@@ -132,13 +134,13 @@ def test_a_question_with_no_day_is_unanswerable_and_a_decline_passes(tables):
 
 
 def test_a_day_the_tables_hold_no_value_for_is_unanswerable(tables):
-    found = evaluation.classify("What is the forecast for 2026-12-20?", TODAY)
+    found = questions.classify("What is the forecast for 2026-12-20?", TODAY)
     assert found["expectations"]["kind"] == "unanswerable"
 
 
 def test_a_classified_record_can_pass(tables):
-    found = evaluation.classify("What will PM2.5 be tomorrow?", TODAY)
-    result = evaluation.value_correct(
+    found = questions.classify("What will PM2.5 be tomorrow?", TODAY)
+    result = scorers.value_correct(
         inputs=found["inputs"],
         outputs="Tomorrow, Sunday 2026-11-29, it will be 10.3.",
         expectations=found["expectations"],
@@ -147,9 +149,9 @@ def test_a_classified_record_can_pass(tables):
 
 
 def test_dataset_questions_cover_every_kind():
-    records = evaluation.build_records([date(2026, 11, 28), date(2026, 11, 27)])
+    records = questions.build_records([date(2026, 11, 28), date(2026, 11, 27)])
     kinds = {record["expectations"]["kind"] for record in records}
-    assert kinds == set(evaluation.KINDS)
+    assert kinds == set(questions.KINDS)
     assert len(records) == 14
 
 
@@ -214,10 +216,10 @@ class Trace:
 
 def test_tool_called_passes_when_the_expected_tool_ran_and_fails_when_it_did_not():
     expectations = {"tool": "get_forecast"}
-    ran = evaluation.tool_called(
+    ran = scorers.tool_called(
         outputs="x", expectations=expectations, trace=Trace("Agent.run", "get_forecast")
     )
-    skipped = evaluation.tool_called(
+    skipped = scorers.tool_called(
         outputs="x", expectations=expectations, trace=Trace("Agent.run")
     )
     assert ran.value

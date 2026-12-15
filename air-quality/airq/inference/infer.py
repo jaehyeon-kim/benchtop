@@ -28,6 +28,11 @@ def forecast(as_of: date, served: model_registry.Served, model) -> pd.DataFrame:
     Inference reads lead N for day as_of + N, which is the forecast issued on `as_of`. Training
     read lead 1 for each day, so lead 1 here is exactly what the model was trained on.
 
+    Args:
+        as_of: The date the forecast is issued on.
+        served: The model version to predict with, with the features it reads.
+        model: The loaded model, which predicts from the feature columns.
+
     Returns:
         One row for each lead with the day and the prediction.
 
@@ -53,9 +58,7 @@ def forecast(as_of: date, served: model_registry.Served, model) -> pd.DataFrame:
         {
             "station_id": config.STATION_ID,
             "as_of": midnight(as_of).replace(tzinfo=None),
-            "day": features["event_timestamp"]
-            .dt.tz_convert("UTC")
-            .dt.tz_localize(None),
+            "day": dataset.naive_utc(features["event_timestamp"]),
             "lead_days": features["lead_days"],
             "model_version": served.version,
             "pm2_5_predicted": [round(float(value), 2) for value in predicted],
@@ -64,7 +67,11 @@ def forecast(as_of: date, served: model_registry.Served, model) -> pd.DataFrame:
 
 
 def write(frame: pd.DataFrame) -> None:
-    """Replaces the stored predictions of every as-of date in the frame with the frame's rows."""
+    """Replaces the stored predictions of every as-of date in the frame with the frame's rows.
+
+    Args:
+        frame: The predictions, with the columns of the `predictions` table.
+    """
     table = iceberg.ensure("predictions")
     schema = iceberg.TABLES["predictions"].schema
     as_of = sorted({stamp.to_pydatetime() for stamp in frame["as_of"]})
@@ -106,9 +113,10 @@ def run(
     dates = sorted(
         {last - timedelta(days=offset) for offset in range(days)} | set(also or [])
     )
-    frames = [
-        forecast(day, item, models[item.version]) for day in dates for item in served
-    ]
+    frames = []
+    for day in dates:
+        for item in served:
+            frames.append(forecast(day, item, models[item.version]))
     frame = pd.concat(frames, ignore_index=True)
     write(frame)
     return frame

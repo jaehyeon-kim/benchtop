@@ -9,7 +9,7 @@ import pytest
 from pyiceberg.catalog.sql import SqlCatalog
 from pyiceberg.utils.config import Config
 
-from airq.feature.load import SINK_LOGGER, _SinkErrors, load
+from airq.feature.load import SINK_LOGGER, SinkErrors, load
 from airq.stores import iceberg
 
 # The first day has no daily air quality row, which needs the day before
@@ -56,7 +56,7 @@ def test_a_table_commit_that_fails_fails_the_load(local_catalog):
 
 def test_only_lost_rows_count_as_sink_errors():
     """Verify that a catalog that answers late is not counted, and a lost batch is."""
-    errors = _SinkErrors()
+    errors = SinkErrors()
     logger = logging.getLogger(SINK_LOGGER)
     logger.addHandler(errors)
     try:

@@ -6,8 +6,10 @@ and as daily features, and the day's mean PM2.5. The values come from `airq.core
 depend only on the seed and the day.
 """
 
+from collections import Counter
 from collections.abc import Callable, Generator
 from datetime import date, timedelta
+from typing import NamedTuple
 
 from desflow import IcebergStorageEgress, SimulationContext
 
@@ -16,10 +18,17 @@ from airq.core.days import midnight
 from airq.core.models import DailyAirQuality, DailyWeather, Observation, WeatherForecast
 from airq.stores.iceberg import FEATURE_TABLES, TABLES
 
-HOUR = 3600
-DAY = 24 * HOUR
+_HOUR = 3600
+_DAY = 24 * _HOUR
 # One Iceberg commit for each flush, so a backfill of a year is a handful of snapshots.
-BATCH_SIZE = 200_000
+_BATCH_SIZE = 200_000
+
+
+class _TableRow(NamedTuple):
+    """A validated row with the table it goes to."""
+
+    table: str
+    row: dict
 
 
 def sink() -> IcebergStorageEgress:
@@ -27,6 +36,9 @@ def sink() -> IcebergStorageEgress:
 
     The tables exist already, created by `airq.stores.iceberg.reset`, so the sink only writes.
     PyIceberg reads the catalog's address and credentials from the environment.
+
+    Returns:
+        The sink for the four feature tables.
     """
     specs = [TABLES[name] for name in FEATURE_TABLES]
     return IcebergStorageEgress(
@@ -37,8 +49,17 @@ def sink() -> IcebergStorageEgress:
     )
 
 
-def hour_rows(seed: int, day: date, hour: int) -> list[tuple[str, dict]]:
-    """Returns the validated row that the measured hour writes, with the table it goes to."""
+def hour_rows(seed: int, day: date, hour: int) -> list[_TableRow]:
+    """Returns the validated row that the measured hour writes, with the table it goes to.
+
+    Args:
+        seed: The seed of the world.
+        day: The day.
+        hour: The hour of the day, from 0 to 23.
+
+    Returns:
+        One row for `observations`.
+    """
     weather = world.true_weather(seed, day)
     row = Observation(
         station_id=config.STATION_ID,
@@ -48,12 +69,12 @@ def hour_rows(seed: int, day: date, hour: int) -> list[tuple[str, dict]]:
         precipitation=float(weather.precipitation[hour]),
         pm2_5=float(world.pm25_hours(seed, day)[hour]),
     )
-    return [("observations", row.model_dump(mode="json"))]
+    return [_TableRow("observations", row.model_dump(mode="json"))]
 
 
-def forecast_rows(seed: int, issued_on: date) -> list[tuple[str, dict]]:
+def _forecast_rows(seed: int, issued_on: date) -> list[_TableRow]:
     """Returns the rows of the forecast issued on a day: 24 hours and one daily row for each lead."""
-    rows: list[tuple[str, dict]] = []
+    rows: list[_TableRow] = []
     for lead in config.FORECAST_LEADS:
         target = issued_on + timedelta(days=lead)
         forecast = world.forecast_weather(seed, target, lead)
@@ -66,7 +87,7 @@ def forecast_rows(seed: int, issued_on: date) -> list[tuple[str, dict]]:
                 wind_speed_10m=float(forecast.wind[hour]),
                 precipitation=float(forecast.precipitation[hour]),
             )
-            rows.append(("weather_forecasts", hourly.model_dump(mode="json")))
+            rows.append(_TableRow("weather_forecasts", hourly.model_dump(mode="json")))
         daily = DailyWeather(
             station_id=config.STATION_ID,
             day=midnight(target),
@@ -75,16 +96,24 @@ def forecast_rows(seed: int, issued_on: date) -> list[tuple[str, dict]]:
             wind_speed_10m_mean=round(float(forecast.wind.mean()), 2),
             wet_hours=forecast.wet_hours(),
         )
-        rows.append(("daily_weather", daily.model_dump(mode="json")))
+        rows.append(_TableRow("daily_weather", daily.model_dump(mode="json")))
     return rows
 
 
-def day_rows(seed: int, day: date, first_day: date) -> list[tuple[str, dict]]:
+def day_rows(seed: int, day: date, first_day: date) -> list[_TableRow]:
     """Returns the rows written when a day ends.
 
     The first day of the history has no day before it, so it gets no `daily_air_quality` row.
+
+    Args:
+        seed: The seed of the world.
+        day: The day that ends.
+        first_day: The first day of the history in the tables.
+
+    Returns:
+        The forecast rows issued on the day and, after the first day, the day's air quality row.
     """
-    rows = forecast_rows(seed, day)
+    rows = _forecast_rows(seed, day)
     if day > first_day:
         quality = DailyAirQuality(
             station_id=config.STATION_ID,
@@ -93,8 +122,44 @@ def day_rows(seed: int, day: date, first_day: date) -> list[tuple[str, dict]]:
             is_weekend=int(world.is_weekend(day)),
             pm2_5_lag1=world.daily_pm25(seed, day - timedelta(days=1)),
         )
-        rows.append(("daily_air_quality", quality.model_dump(mode="json")))
+        rows.append(_TableRow("daily_air_quality", quality.model_dump(mode="json")))
     return rows
+
+
+class _Publisher:
+    """Publishes rows as events of the simulation, numbering each row and counting them by table."""
+
+    def __init__(self, env, written: Counter[str] | None) -> None:
+        self.env = env
+        self.written = written
+        self.count = 0
+
+    def publish(self, rows: list[_TableRow]) -> None:
+        """Publishes each row as an event for its table."""
+        for table, row in rows:
+            self.count += 1
+            value = {"__table__": TABLES[table].identifier, **row}
+            self.env.publish_event(
+                config.STATION_ID, value, task=table, instance=self.count
+            )
+            if self.written is not None:
+                self.written[table] += 1
+
+
+def _station(
+    seed: int, first_day: date, run_days: list[date], written: Counter[str] | None
+) -> Callable[[SimulationContext], Generator]:
+    """Returns the process of the station: each hour's row, then each day's rows."""
+
+    def station(context: SimulationContext) -> Generator:
+        publisher = _Publisher(context.env, written)
+        for day in run_days:
+            for hour in range(24):
+                yield context.env.timeout(_HOUR)
+                publisher.publish(hour_rows(seed, day, hour))
+            publisher.publish(day_rows(seed, day, first_day))
+
+    return station
 
 
 def build(
@@ -102,7 +167,7 @@ def build(
     first_day: date,
     run_days: list[date],
     egress: IcebergStorageEgress,
-    on_rows: Callable[[str, int], None] | None = None,
+    written: Counter[str] | None = None,
 ) -> SimulationContext:
     """Builds the simulation of the days given, as fast as the machine allows.
 
@@ -111,7 +176,7 @@ def build(
         first_day: The first day of the history in the tables, which has no `daily_air_quality` row.
         run_days: The consecutive days to simulate.
         egress: Where the rows go.
-        on_rows: Called with a table name and a row count each time rows are published.
+        written: A counter that gets one for each row published to a table, when given.
 
     Returns:
         The simulation, ready for `run(until=...)` with `run_seconds(len(run_days))`.
@@ -121,31 +186,18 @@ def build(
         factor=0.0,
         random_seed=seed,
         logical_start_time=midnight(run_days[0]),
-    ).add_egress(egress, batch_size=BATCH_SIZE)
-
-    def station(context: SimulationContext) -> Generator:
-        env = context.env
-        count = 0
-
-        def publish(rows: list[tuple[str, dict]]) -> None:
-            nonlocal count
-            for table, row in rows:
-                count += 1
-                value = {"__table__": TABLES[table].identifier, **row}
-                env.publish_event(config.STATION_ID, value, task=table, instance=count)
-                if on_rows:
-                    on_rows(table, 1)
-
-        for day in run_days:
-            for hour in range(24):
-                yield env.timeout(HOUR)
-                publish(hour_rows(seed, day, hour))
-            publish(day_rows(seed, day, first_day))
-
-    app.add_process(station)
+    ).add_egress(egress, batch_size=_BATCH_SIZE)
+    app.add_process(_station(seed, first_day, run_days, written))
     return app
 
 
 def run_seconds(n_days: int) -> int:
-    """Returns the run length for `n_days` days, one second past the last event so that it is published."""
-    return n_days * DAY + 1
+    """Returns the run length for `n_days` days, one second past the last event so that it is published.
+
+    Args:
+        n_days: How many days are simulated.
+
+    Returns:
+        The length in seconds.
+    """
+    return n_days * _DAY + 1

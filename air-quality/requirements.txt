@@ -19,6 +19,5 @@ requests==2.34.2
 boto3==1.44.21
 sqlalchemy==2.1.10
 pydantic==2.14.4
-python-dateutil==2.9.0.post0
 dateparser==1.5.1
 pytest==9.2.0

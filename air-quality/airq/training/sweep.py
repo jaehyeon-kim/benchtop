@@ -9,7 +9,6 @@ the as-of date, so the forecast for N days ahead can use the value from N days b
 """
 
 import argparse
-import logging
 import warnings
 from dataclasses import dataclass
 
@@ -26,16 +25,13 @@ from xgboost import XGBRegressor
 from airq.core import config
 from airq.stores import iceberg
 from airq.training import dataset
-from airq.training.train import TEST_SHARE
 
-logger = logging.getLogger(__name__)
-
-MIN_GAIN = 0.05  # An input stays when it lowers the MAE by at least this share.
-MAX_LAG = 3
+_MIN_GAIN = 0.05  # An input stays when it lowers the MAE by at least this share.
+_MAX_LAG = 3
 
 
 @dataclass(frozen=True)
-class Step:
+class _Step:
     """The score of one feature set."""
 
     name: str
@@ -45,35 +41,52 @@ class Step:
 
 
 def mae_on_test_days(frame: pd.DataFrame, columns: list[str]) -> float:
-    """Trains on the first 80% of the days and returns the MAE on the last 20%."""
-    train_set, test_set = train_test_split(frame, test_size=TEST_SHARE, shuffle=False)
+    """Trains on the first 80% of the days and returns the MAE on the last 20%.
+
+    Args:
+        frame: The training frame, one row for each day.
+        columns: The input columns to train on.
+
+    Returns:
+        The mean absolute error on the test days.
+    """
+    train_set, test_set = train_test_split(
+        frame, test_size=config.TEST_SHARE, shuffle=False
+    )
     model = XGBRegressor().fit(train_set[columns], train_set["pm2_5"])
     return float(
         mean_absolute_error(test_set["pm2_5"], model.predict(test_set[columns]))
     )
 
 
-def with_lags(frame: pd.DataFrame) -> pd.DataFrame:
-    """Adds the PM2.5 of 1 to `MAX_LAG` days before each day and drops the days that lack one."""
+def _with_lags(frame: pd.DataFrame) -> pd.DataFrame:
+    """Adds the PM2.5 of 1 to `_MAX_LAG` days before each day and drops the days that lack one."""
     frame = frame.sort_values("day").reset_index(drop=True)
-    for lag in range(1, MAX_LAG + 1):
+    for lag in range(1, _MAX_LAG + 1):
         frame[f"pm2_5_lag{lag}"] = frame["pm2_5"].shift(lag)
     return frame.dropna().reset_index(drop=True)
 
 
-def add_inputs(frame: pd.DataFrame) -> list[Step]:
-    """Part one: weather, then the weekend flag, then each lag, kept while each gains `MIN_GAIN`."""
-    candidates = ["is_weekend", *[f"pm2_5_lag{lag}" for lag in range(1, MAX_LAG + 1)]]
+def add_inputs(frame: pd.DataFrame) -> list[_Step]:
+    """Part one: weather, then the weekend flag, then each lag, kept while each gains `_MIN_GAIN`.
+
+    Args:
+        frame: The training frame with the lags, from `_with_lags`.
+
+    Returns:
+        One step for the weather and one for each input tried, with its MAE and whether it is kept.
+    """
+    candidates = ["is_weekend", *[f"pm2_5_lag{lag}" for lag in range(1, _MAX_LAG + 1)]]
     columns = list(dataset.WEATHER)
     best = mae_on_test_days(frame, columns)
-    steps = [Step("weather", tuple(columns), best, True)]
+    steps = [_Step("weather", tuple(columns), best, True)]
     stopped = False
     for name in candidates:
         mae = mae_on_test_days(frame, [*columns, name])
         # Inputs are kept while each gains, so the first one that does not stops the chain. The
         # rest are still scored to show what they would add, and none of them is kept.
-        kept = not stopped and mae <= best * (1 - MIN_GAIN)
-        steps.append(Step(f"+ {name}", (*columns, name), mae, kept))
+        kept = not stopped and mae <= best * (1 - _MIN_GAIN)
+        steps.append(_Step(f"+ {name}", (*columns, name), mae, kept))
         if kept:
             columns.append(name)
             best = mae
@@ -82,7 +95,7 @@ def add_inputs(frame: pd.DataFrame) -> list[Step]:
     return steps
 
 
-def lag_by_lead(labels: pd.DataFrame) -> pd.DataFrame:
+def _lag_by_lead(labels: pd.DataFrame) -> pd.DataFrame:
     """Part two: for each lead, the MAE with and without the lag that is known at that lead."""
     rows = []
     measured = labels.set_index("day")["pm2_5"]
@@ -90,9 +103,7 @@ def lag_by_lead(labels: pd.DataFrame) -> pd.DataFrame:
         weather = dataset.read_features(
             dataset.entity_frame(labels["day"], lead), ("weather_v1",)
         )
-        weather["day"] = (
-            weather["event_timestamp"].dt.tz_convert("UTC").dt.tz_localize(None)
-        )
+        weather["day"] = dataset.naive_utc(weather["event_timestamp"])
         frame = weather.merge(labels[["day", "pm2_5"]], on="day").sort_values("day")
         frame["is_weekend"] = (frame["day"].dt.dayofweek >= 5).astype(int)
         with warnings.catch_warnings():
@@ -112,7 +123,7 @@ def lag_by_lead(labels: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def chart(steps: list[Step], by_lead: pd.DataFrame) -> plt.Figure:
+def _chart(steps: list[_Step], by_lead: pd.DataFrame) -> plt.Figure:
     """Draws both parts in the project's chart style."""
     with (
         plt.xkcd(scale=0.5, length=100, randomness=2),
@@ -153,9 +164,9 @@ def main() -> None:
     argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     ).parse_args()
-    frame, _ = dataset.training_frame("v2")
-    steps = add_inputs(with_lags(frame))
-    by_lead = lag_by_lead(
+    frame = dataset.training_frame("v2").frame
+    steps = add_inputs(_with_lags(frame))
+    by_lead = _lag_by_lead(
         iceberg.read("daily_air_quality", columns=("day", "pm2_5"))
         .sort_values("day")
         .reset_index(drop=True)
@@ -166,7 +177,7 @@ def main() -> None:
         for index, step in enumerate(steps):
             mlflow.log_metric("mae", step.mae, step=index)
         mlflow.log_table(by_lead, "lag_by_lead.json")
-        mlflow.log_figure(chart(steps, by_lead), "feature_sweep.png")
+        mlflow.log_figure(_chart(steps, by_lead), "feature_sweep.png")
     print(
         pd.DataFrame(
             [

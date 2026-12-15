@@ -15,26 +15,53 @@ from airq.core.days import last_day, midnight, parse_until
 from airq.feature import simulation
 from airq.stores import iceberg
 
-logger = logging.getLogger(__name__)
-
 # desflow's Iceberg sink logs a batch it cannot write and goes on, so the load listens for these errors
 SINK_LOGGER = "desflow.connectors.egress"
 # The messages that mean rows were lost. A catalog that answers late is also logged as an error,
 # but the sink builds it again at the next write and loses nothing, so it is not counted.
-LOST_ROWS = ("Iceberg Writer: batch not written", "Iceberg Writer: could not write")
+_LOST_ROWS = ("Iceberg Writer: batch not written", "Iceberg Writer: could not write")
 
 
-class _SinkErrors(logging.Handler):
+class SinkErrors(logging.Handler):
     """Keeps the errors that desflow's sinks log when they lose rows during a run."""
 
     def __init__(self) -> None:
+        """Listens to records of level ERROR and above."""
         super().__init__(logging.ERROR)
         self.messages: list[str] = []
 
     def emit(self, record: logging.LogRecord) -> None:
+        """Keeps the record's message when it says rows were lost.
+
+        Args:
+            record: The log record.
+        """
         message = record.getMessage()
-        if message.startswith(LOST_ROWS):
+        if message.startswith(_LOST_ROWS):
             self.messages.append(message)
+
+
+def _simulate(seed: int, first_day: date, run_days: list[date]) -> dict[str, int]:
+    """Runs the simulation of the days and returns the rows published to each table.
+
+    Raises:
+        RuntimeError: When a sink logs that it lost rows, such as a table commit that failed.
+    """
+    written: Counter[str] = Counter()
+    app = simulation.build(seed, first_day, run_days, simulation.sink(), written)
+    errors = SinkErrors()
+    sink_logger = logging.getLogger(SINK_LOGGER)
+    sink_logger.addHandler(errors)
+    try:
+        app.run(until=simulation.run_seconds(len(run_days)))
+    finally:
+        sink_logger.removeHandler(errors)
+    if errors.messages:
+        raise RuntimeError(
+            f"The load is incomplete: {len(errors.messages)} sink errors, the first: "
+            f"{errors.messages[0]}"
+        )
+    return dict(written)
 
 
 def load(
@@ -70,33 +97,13 @@ def load(
     catalog = iceberg.get_catalog()
     if reset:
         iceberg.reset(seed, midnight(run_days[0]), catalog)
-    seed, first_hour = iceberg.stored_settings(catalog)
-    first_day = first_hour.date()
+    stored = iceberg.stored_settings(catalog)
+    first_day = stored.first_hour.date()
     if run_days[0] < first_day:
         raise ValueError(
             f"{run_days[0]} is before the first day of the history, {first_day}"
         )
-    written: Counter[str] = Counter()
-    app = simulation.build(
-        seed,
-        first_day,
-        run_days,
-        simulation.sink(),
-        lambda table, rows: written.update({table: rows}),
-    )
-    errors = _SinkErrors()
-    sink_logger = logging.getLogger(SINK_LOGGER)
-    sink_logger.addHandler(errors)
-    try:
-        app.run(until=simulation.run_seconds(n_days))
-    finally:
-        sink_logger.removeHandler(errors)
-    if errors.messages:
-        raise RuntimeError(
-            f"The load is incomplete: {len(errors.messages)} sink errors, the first: "
-            f"{errors.messages[0]}"
-        )
-    return dict(written)
+    return _simulate(stored.seed, first_day, run_days)
 
 
 def main() -> None:

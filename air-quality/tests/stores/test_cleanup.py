@@ -4,20 +4,36 @@ from airq.core import config
 from airq.stores import airflow, cleanup, s3
 
 
-class FakeS3:
-    """Holds keys in memory, as the bucket's paginated list and batch delete see them."""
+class FakeObjects:
+    """The objects of a bucket under a prefix, as boto3's collection lists and deletes them."""
+
+    def __init__(self, keys, prefix):
+        self.keys = keys
+        self.prefix = prefix
+
+    def __iter__(self):
+        return iter(sorted(self.matching()))
+
+    def matching(self):
+        matching = []
+        for key in self.keys:
+            if key.startswith(self.prefix):
+                matching.append(key)
+        return matching
+
+    def delete(self):
+        self.keys.difference_update(self.matching())
+
+
+class FakeBucket:
+    """Holds keys in memory, as the bucket's `objects.filter(Prefix=...)` sees them."""
 
     def __init__(self, keys):
         self.keys = set(keys)
+        self.objects = self
 
-    def get_paginator(self, name):
-        return self
-
-    def paginate(self, Bucket, Prefix):
-        return [{"Contents": [{"Key": k} for k in self.keys if k.startswith(Prefix)]}]
-
-    def delete_objects(self, Bucket, Delete):
-        self.keys -= {item["Key"] for item in Delete["Objects"]}
+    def filter(self, Prefix):
+        return FakeObjects(self.keys, Prefix)
 
 
 def test_the_cleanup_deletes_the_project_dag_files_and_keeps_other_projects_files(
@@ -29,8 +45,8 @@ def test_the_cleanup_deletes_the_project_dag_files_and_keeps_other_projects_file
         f"{prefix}/ch06/nasdaq_train.py",
         f"{prefix}/odctl_catalog.py",
     }
-    fake = FakeS3(foreign | set(s3.dag_files()))
-    monkeypatch.setattr(s3, "client", lambda: fake)
+    fake = FakeBucket(foreign | set(s3.dag_files()))
+    monkeypatch.setattr(s3, "bucket", lambda name: fake)
 
     def no_airflow():
         raise requests.ConnectionError

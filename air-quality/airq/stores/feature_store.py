@@ -34,7 +34,7 @@ from feast.types import Float64, Int64, UnixTimestamp
 
 from airq.core import config
 
-VERSIONS = ("v1", "v2")
+_VERSIONS = ("v1", "v2")
 
 # Feast warns that on-demand views do not scale for large offline reads. The calendar view reads
 # one day for each row, so the warning does not apply here.
@@ -55,7 +55,7 @@ lead = Entity(
     description="How many days before the day the forecast was issued, from 1 to 7",
 )
 
-daily_weather = IcebergSource(
+_daily_weather = IcebergSource(
     name="daily_weather",
     # An empty warehouse and the catalog name `odctl` make PyIceberg read the catalog's address
     # and credentials from the PYICEBERG_CATALOG__ODCTL__* variables (odctl's `feast` notes).
@@ -77,23 +77,24 @@ weather_v1 = FeatureView(
         Field(name="wind_speed_10m_mean", dtype=Float64),
         Field(name="wet_hours", dtype=Int64),
     ],
-    source=daily_weather,
+    source=_daily_weather,
     online=False,
     description="The mean temperature, mean wind speed and wet hours of one day, as forecast at one lead",
 )
 
-calendar_request = RequestSource(
+_calendar_request = RequestSource(
     name="calendar_request",
     schema=[Field(name="day", dtype=UnixTimestamp)],
 )
 
 
 @on_demand_feature_view(
-    sources=[calendar_request],
+    name="calendar_v2",
+    sources=[_calendar_request],
     schema=[Field(name="is_weekend", dtype=Int64)],
     description="Whether the day is a Saturday or a Sunday, worked out from the day itself",
 )
-def calendar_v2(inputs: pd.DataFrame) -> pd.DataFrame:
+def _calendar_v2(inputs: pd.DataFrame) -> pd.DataFrame:
     """Returns 1 for a Saturday or a Sunday and 0 for any other day, for days with no stored row."""
     out = pd.DataFrame()
     out["is_weekend"] = (
@@ -102,7 +103,7 @@ def calendar_v2(inputs: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def repo_config() -> RepoConfig:
+def _repo_config() -> RepoConfig:
     """Returns the repository configuration: PostgreSQL registry, DuckDB offline store, no online store."""
     return RepoConfig(
         project=config.FEAST_PROJECT,
@@ -119,18 +120,32 @@ def repo_config() -> RepoConfig:
 
 
 def get_store() -> FeatureStore:
-    """Returns the feature store that reads the registry in PostgreSQL."""
-    return FeatureStore(config=repo_config())
+    """Returns the feature store that reads the registry in PostgreSQL.
+
+    Returns:
+        The feature store.
+    """
+    return FeatureStore(config=_repo_config())
 
 
 def repo_contents(version: str) -> RepoContents:
-    """Returns the objects a version of the project defines: v1 is the weather view, v2 adds the calendar view."""
-    if version not in VERSIONS:
-        raise ValueError(f"version must be one of {VERSIONS}, not {version!r}")
-    views = [calendar_v2] if version == "v2" else []
+    """Returns the objects a version of the project defines: v1 is the weather view, v2 adds the calendar view.
+
+    Args:
+        version: `v1` or `v2`.
+
+    Returns:
+        The entities, sources and views of the version.
+
+    Raises:
+        ValueError: When the version is not `v1` or `v2`.
+    """
+    if version not in _VERSIONS:
+        raise ValueError(f"version must be one of {_VERSIONS}, not {version!r}")
+    views = [_calendar_v2] if version == "v2" else []
     return RepoContents(
         projects=[Project(name=config.FEAST_PROJECT)],
-        data_sources=[daily_weather, calendar_request],
+        data_sources=[_daily_weather, _calendar_request],
         feature_views=[weather_v1],
         on_demand_feature_views=views,
         stream_feature_views=[],
@@ -141,35 +156,53 @@ def repo_contents(version: str) -> RepoContents:
     )
 
 
+def _project_first(diff) -> tuple[bool, str, str]:
+    """Returns the sort key of one diff of the registry: the project first, then each kind by name."""
+    return (
+        diff.feast_object_type != FeastObjectType.PROJECT,
+        diff.feast_object_type.value,
+        diff.name,
+    )
+
+
+def _is_unchanged_of_ours(diff) -> bool:
+    """Returns whether a diff is an entity or a view that stays as it is, and that this project defines."""
+    is_unchanged = diff.transition_type == TransitionType.UNCHANGED
+    is_entity_or_view = diff.feast_object_type in (
+        FeastObjectType.ENTITY,
+        FeastObjectType.FEATURE_VIEW,
+    )
+    # Feast adds its own `__dummy` entity for views without one, and it is not ours.
+    return is_unchanged and is_entity_or_view and diff.name != "__dummy"
+
+
 def plan(version: str) -> str:
     """Returns what applying a version would change in the registry, and changes nothing.
 
     Feast prints only the changes. A last line names the entities and views that stay as they are,
     which is how a reader sees that adding v2 leaves `weather_v1` alone.
+
+    Args:
+        version: `v1` or `v2`.
+
+    Returns:
+        Feast's diff, then a line `Unchanged:` with the names that stay as they are.
+
+    Raises:
+        ValueError: When the version is not `v1` or `v2`.
     """
     registry_diff, _, _ = get_store().plan(repo_contents(version))
     # Feast builds the diff from sets, so its order changes between runs. Sort it, project first,
     # so every run prints the same lines in the same order.
-    registry_diff.feast_object_diffs.sort(
-        key=lambda item: (
-            item.feast_object_type != FeastObjectType.PROJECT,
-            item.feast_object_type.value,
-            item.name,
-        )
-    )
-    kept = (FeastObjectType.ENTITY, FeastObjectType.FEATURE_VIEW)
-    # Feast adds its own `__dummy` entity for views without one, and it is not ours.
-    unchanged = sorted(
-        item.name
-        for item in registry_diff.feast_object_diffs
-        if item.transition_type == TransitionType.UNCHANGED
-        and item.feast_object_type in kept
-        and item.name != "__dummy"
-    )
-    return f"{registry_diff.to_string()}Unchanged: {', '.join(unchanged)}"
+    registry_diff.feast_object_diffs.sort(key=_project_first)
+    unchanged = []
+    for diff in registry_diff.feast_object_diffs:
+        if _is_unchanged_of_ours(diff):
+            unchanged.append(diff.name)
+    return f"{registry_diff.to_string()}Unchanged: {', '.join(sorted(unchanged))}"
 
 
-def apply(version: str) -> None:
+def _apply(version: str) -> None:
     """Registers a version's objects. Feast prints a `Deploying infrastructure for` line, not the diff."""
     store = get_store()
     # Feast's check of an Iceberg source calls the REST catalog at the address stored in the
@@ -190,12 +223,12 @@ def main() -> None:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("command", choices=["plan", "apply"])
-    parser.add_argument("version", choices=VERSIONS)
+    parser.add_argument("version", choices=_VERSIONS)
     args = parser.parse_args()
     if args.command == "plan":
         print(plan(args.version))
     else:
-        apply(args.version)
+        _apply(args.version)
 
 
 if __name__ == "__main__":

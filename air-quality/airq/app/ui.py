@@ -11,7 +11,7 @@ from airq.app import assistant, feedback, reports
 from airq.core import config
 from airq.stores import model_registry
 
-PORT = 8090
+_PORT = 8090
 
 
 def _roles() -> dict[int, str]:
@@ -88,7 +88,7 @@ def _lead_chart(roles: dict[int, str]) -> dict:
     return chart
 
 
-def monitoring_tab() -> None:
+def _monitoring_tab() -> None:
     """Fills the Monitoring tab: the forecast against the measurements, the daily error and the error by lead."""
     roles = _roles()
     if not roles or reports.scored().empty:
@@ -115,16 +115,46 @@ def monitoring_tab() -> None:
         ],
         rows=summary.round(2).to_dict("records"),
     ).props("dense flat")
-    champion = next(
-        (version for version, role in roles.items() if role == "champion"), None
-    )
+    champion = _champion_version(roles)
     if champion is not None:
         ui.echart(_forecast_chart(champion, "champion")).classes("w-full h-80")
     ui.echart(_daily_error_chart(roles)).classes("w-full h-80")
     ui.echart(_lead_chart(roles)).classes("w-full h-80")
 
 
-def assistant_tab() -> None:
+def _champion_version(roles: dict[int, str]) -> int | None:
+    """Returns the model version that holds the champion role, or None when none does."""
+    for version, role in roles.items():
+        if role == "champion":
+            return version
+    return None
+
+
+def _rate(trace_id: str, good: bool) -> None:
+    """Sends a thumbs up or down on an answer and tells the user."""
+    feedback.send(trace_id, good)
+    ui.notify("Thanks, feedback saved")
+
+
+def _thumb_handler(trace_id: str, good: bool):
+    """Returns the click handler that rates one answer."""
+
+    def handler(_event) -> None:
+        _rate(trace_id, good)
+
+    return handler
+
+
+def _thumbs(trace_id: str) -> None:
+    """Adds the thumbs up and thumbs down buttons of one answer."""
+    with ui.row():
+        for icon, good in (("thumb_up", True), ("thumb_down", False)):
+            ui.button(icon=icon, on_click=_thumb_handler(trace_id, good)).props(
+                "flat dense"
+            )
+
+
+def _assistant_tab() -> None:
     """Fills the Assistant tab: a question box, the answer, and thumbs up and down on each answer.
 
     Each browser tab has its own session id, set on every trace it makes.
@@ -141,10 +171,6 @@ def assistant_tab() -> None:
     ).classes("text-sm text-gray-600")
     log = ui.column().classes("w-full")
 
-    def rate(trace_id: str, good: bool) -> None:
-        feedback.send(trace_id, good)
-        ui.notify("Thanks, feedback saved")
-
     async def ask() -> None:
         question = box.value.strip()
         if not question:
@@ -155,16 +181,10 @@ def assistant_tab() -> None:
             waiting = ui.spinner()
         reply = await run.io_bound(app.ask, question)
         waiting.delete()
-        with log, ui.chat_message(reply.text, sent=False):
+        answer = reply.text or f"The assistant failed: {reply.error}"
+        with log, ui.chat_message(answer, sent=False):
             if reply.trace_id:
-                with ui.row():
-                    for label, good in (("thumb_up", True), ("thumb_down", False)):
-                        ui.button(
-                            icon=label,
-                            on_click=lambda _, good=good, trace=reply.trace_id: rate(
-                                trace, good
-                            ),
-                        ).props("flat dense")
+                _thumbs(reply.trace_id)
 
     with ui.row().classes("w-full items-center"):
         box = (
@@ -177,7 +197,7 @@ def assistant_tab() -> None:
 
 
 @ui.page("/")
-def index() -> None:
+def _index() -> None:
     """Builds the page: a Monitoring tab and an Assistant tab."""
     ui.page_title("Air quality")
     with ui.tabs().classes("w-full") as tabs:
@@ -185,15 +205,15 @@ def index() -> None:
         chat = ui.tab("Assistant")
     with ui.tab_panels(tabs, value=monitoring).classes("w-full"):
         with ui.tab_panel(monitoring):
-            monitoring_tab()
+            _monitoring_tab()
         with ui.tab_panel(chat):
-            assistant_tab()
+            _assistant_tab()
 
 
 def main() -> None:
     """Starts the app on port 8090."""
     assistant.setup()
-    ui.run(port=PORT, reload=False, show=False, title="Air quality")
+    ui.run(port=_PORT, reload=False, show=False, title="Air quality")
 
 
 if __name__ in {"__main__", "__mp_main__"}:

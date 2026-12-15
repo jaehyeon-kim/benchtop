@@ -7,6 +7,7 @@ The test builds the `weather_v1` view's entities, schema and ttl over a small Pa
 from datetime import UTC, datetime
 
 import pandas as pd
+import pytest
 from feast import FeatureStore, FeatureView, FileSource, RepoConfig
 
 from airq.core import config
@@ -17,8 +18,9 @@ def _day(number: int) -> datetime:
     return datetime(2026, 9, number, tzinfo=UTC)
 
 
-def test_each_request_gets_the_forecast_for_its_own_day_and_lead(tmp_path):
-    """A request gets the forecast of its own day and lead, and nothing when that row is missing."""
+@pytest.fixture
+def store(tmp_path):
+    """Returns a feature store with the `weather_v1` view over a small Parquet copy of the table."""
     rows = pd.DataFrame(
         {
             "station_id": config.STATION_ID,
@@ -40,7 +42,7 @@ def test_each_request_gets_the_forecast_for_its_own_day_and_lead(tmp_path):
             path=str(tmp_path / "daily_weather.parquet"), timestamp_field="day"
         ),
     )
-    store = FeatureStore(
+    feature_store = FeatureStore(
         config=RepoConfig(
             project="airq_test",
             provider="local",
@@ -50,7 +52,12 @@ def test_each_request_gets_the_forecast_for_its_own_day_and_lead(tmp_path):
             entity_key_serialization_version=3,
         )
     )
-    store.apply([station, lead, view])
+    feature_store.apply([station, lead, view])
+    return feature_store
+
+
+def test_each_request_gets_the_forecast_for_its_own_day_and_lead(store):
+    """A request gets the forecast of its own day and lead, and nothing when that row is missing."""
     entities = pd.DataFrame(
         {
             "station_id": config.STATION_ID,

@@ -13,23 +13,29 @@ from datetime import date
 import mlflow
 from mlflow.entities import AssessmentSource, AssessmentSourceType
 
-from airq.app import assistant, evaluation
+from airq.app import assistant, questions
 from airq.core import config
 
-FEEDBACK_NAME = "user_feedback"
+_FEEDBACK_NAME = "user_feedback"
 
 
 def send(trace_id: str, good: bool, user: str = "app-user") -> None:
-    """Records a thumbs up (True) or a thumbs down (False) on a trace, as human feedback."""
+    """Records a thumbs up (True) or a thumbs down (False) on a trace, as human feedback.
+
+    Args:
+        trace_id: The trace of the answer.
+        good: True for a thumbs up, False for a thumbs down.
+        user: Who gave the feedback.
+    """
     mlflow.log_feedback(
         trace_id=trace_id,
-        name=FEEDBACK_NAME,
+        name=_FEEDBACK_NAME,
         value=good,
         source=AssessmentSource(source_type=AssessmentSourceType.HUMAN, source_id=user),
     )
 
 
-def rejected() -> list[dict[str, str]]:
+def _rejected() -> list[dict[str, str]]:
     """Returns the question, date and trace id of every answer that got a thumbs down."""
     experiment = mlflow.get_experiment_by_name(config.ASSISTANT_EXPERIMENT)
     # MLflow filters on the feedback itself, so the search does not depend on how many traces the
@@ -37,7 +43,7 @@ def rejected() -> list[dict[str, str]]:
     found = []
     for trace in mlflow.search_traces(
         locations=[experiment.experiment_id],
-        filter_string=f"feedback.{FEEDBACK_NAME} = 'false'",
+        filter_string=f"feedback.{_FEEDBACK_NAME} = 'false'",
         return_type="list",
     ):
         inputs = json.loads(trace.data.request)
@@ -51,19 +57,19 @@ def rejected() -> list[dict[str, str]]:
     return found
 
 
-def merge() -> int:
+def _merge() -> int:
     """Adds the rejected questions to the dataset, and returns how many there were.
 
-    Each record gets its kind, tool and days from `evaluation.classify`, the same code that
+    Each record gets its kind, tool and days from `questions.classify`, the same code that
     reads any question, so the expected value comes from the tables like the other records'.
     A question the data cannot answer becomes `unanswerable`, and a correct answer declines.
     """
     records = [
-        evaluation.classify(item["question"], date.fromisoformat(item["today"]))
-        for item in rejected()
+        questions.classify(item["question"], date.fromisoformat(item["today"]))
+        for item in _rejected()
     ]
     if records:
-        evaluation.get_dataset().merge_records(records)
+        questions.get_dataset().merge_records(records)
     return len(records)
 
 
@@ -90,10 +96,10 @@ def main() -> None:
         send(trace_id, good=not args.bad)
         print(f"sent a thumbs {'down' if args.bad else 'up'} on {trace_id}")
     elif args.command == "rejected":
-        for item in rejected():
+        for item in _rejected():
             print(item["today"], item["question"], item["trace_id"])
     else:
-        count = merge()
+        count = _merge()
         print(
             f"merged {count} rejected question{'' if count == 1 else 's'} into {config.DATASET_NAME}"
         )

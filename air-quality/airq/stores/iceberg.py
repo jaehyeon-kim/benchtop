@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import datetime
+from typing import NamedTuple
 
 import pandas as pd
 import pyarrow as pa
@@ -11,13 +12,13 @@ from pyiceberg.table import Table
 
 from airq.core import config
 
-SEED_PROPERTY = "airq.seed"
-FIRST_HOUR_PROPERTY = "airq.first_hour"
-TS = pa.timestamp("us")
+_SEED_PROPERTY = "airq.seed"
+_FIRST_HOUR_PROPERTY = "airq.first_hour"
+_TS = pa.timestamp("us")
 
 
 @dataclass(frozen=True)
-class TableSpec:
+class _TableSpec:
     """One table: its name in the namespace, its columns and the columns that identify a row."""
 
     name: str
@@ -30,18 +31,25 @@ class TableSpec:
         return f"{config.NAMESPACE}.{self.name}"
 
 
+class _StoredSettings(NamedTuple):
+    """The seed and the first hour that the last reset stored on the tables."""
+
+    seed: int
+    first_hour: datetime
+
+
 def _schema(*fields: tuple[str, pa.DataType]) -> pa.Schema:
     return pa.schema([pa.field(name, kind) for name, kind in fields])
 
 
-TABLES: dict[str, TableSpec] = {
+TABLES: dict[str, _TableSpec] = {
     spec.name: spec
     for spec in (
-        TableSpec(
+        _TableSpec(
             "observations",
             _schema(
                 ("station_id", pa.string()),
-                ("ts", TS),
+                ("ts", _TS),
                 ("temperature_2m", pa.float64()),
                 ("wind_speed_10m", pa.float64()),
                 ("precipitation", pa.float64()),
@@ -49,11 +57,11 @@ TABLES: dict[str, TableSpec] = {
             ),
             ("station_id", "ts"),
         ),
-        TableSpec(
+        _TableSpec(
             "weather_forecasts",
             _schema(
                 ("station_id", pa.string()),
-                ("ts", TS),
+                ("ts", _TS),
                 ("lead_days", pa.int64()),
                 ("temperature_2m", pa.float64()),
                 ("wind_speed_10m", pa.float64()),
@@ -61,35 +69,35 @@ TABLES: dict[str, TableSpec] = {
             ),
             ("station_id", "ts", "lead_days"),
         ),
-        TableSpec(
+        _TableSpec(
             "daily_weather",
             _schema(
                 ("station_id", pa.string()),
                 ("lead_days", pa.int64()),
-                ("day", TS),
+                ("day", _TS),
                 ("temperature_2m_mean", pa.float64()),
                 ("wind_speed_10m_mean", pa.float64()),
                 ("wet_hours", pa.int64()),
             ),
             ("station_id", "lead_days", "day"),
         ),
-        TableSpec(
+        _TableSpec(
             "daily_air_quality",
             _schema(
                 ("station_id", pa.string()),
-                ("day", TS),
+                ("day", _TS),
                 ("pm2_5", pa.float64()),
                 ("is_weekend", pa.int64()),
                 ("pm2_5_lag1", pa.float64()),
             ),
             ("station_id", "day"),
         ),
-        TableSpec(
+        _TableSpec(
             "predictions",
             _schema(
                 ("station_id", pa.string()),
-                ("as_of", TS),
-                ("day", TS),
+                ("as_of", _TS),
+                ("day", _TS),
                 ("lead_days", pa.int64()),
                 ("model_version", pa.int64()),
                 ("pm2_5_predicted", pa.float64()),
@@ -98,17 +106,40 @@ TABLES: dict[str, TableSpec] = {
         ),
     )
 }
+
+
+def _feature_tables() -> tuple[str, ...]:
+    """Returns the names of the tables the simulation writes: every table but `predictions`."""
+    names = []
+    for name in TABLES:
+        if name != "predictions":
+            names.append(name)
+    return tuple(names)
+
+
 # The simulation writes these four. The inference pipeline writes `predictions`.
-FEATURE_TABLES = tuple(name for name in TABLES if name != "predictions")
+FEATURE_TABLES = _feature_tables()
 
 
 def get_catalog() -> Catalog:
-    """Returns odctl's REST catalog, with its address and credentials read from the environment."""
+    """Returns odctl's REST catalog, with its address and credentials read from the environment.
+
+    Returns:
+        The catalog named `config.CATALOG_NAME`.
+    """
     return load_catalog(config.CATALOG_NAME)
 
 
 def load(name: str, catalog: Catalog | None = None) -> Table:
-    """Loads one of the four tables."""
+    """Loads one of the four tables.
+
+    Args:
+        name: The table's name in the namespace.
+        catalog: The catalog to load it from, `get_catalog()` by default.
+
+    Returns:
+        The table.
+    """
     return (catalog or get_catalog()).load_table(TABLES[name].identifier)
 
 
@@ -116,10 +147,18 @@ def reset(seed: int, first_hour: datetime, catalog: Catalog | None = None) -> No
     """Drops and creates the four tables, storing the seed and the first hour on each.
 
     The predictions of the old data are dropped too, because they describe days that no longer exist.
+
+    Args:
+        seed: The seed of the world, stored on each table.
+        first_hour: The first hour of the history, stored on each table.
+        catalog: The catalog, `get_catalog()` by default.
     """
     catalog = catalog or get_catalog()
     catalog.create_namespace_if_not_exists(config.NAMESPACE)
-    properties = {SEED_PROPERTY: str(seed), FIRST_HOUR_PROPERTY: first_hour.isoformat()}
+    properties = {
+        _SEED_PROPERTY: str(seed),
+        _FIRST_HOUR_PROPERTY: first_hour.isoformat(),
+    }
     if catalog.table_exists(TABLES["predictions"].identifier):
         catalog.drop_table(TABLES["predictions"].identifier)
     for name in FEATURE_TABLES:
@@ -130,15 +169,29 @@ def reset(seed: int, first_hour: datetime, catalog: Catalog | None = None) -> No
 
 
 def ensure(name: str, catalog: Catalog | None = None) -> Table:
-    """Returns a table, creating it first when it does not exist yet."""
+    """Returns a table, creating it first when it does not exist yet.
+
+    Args:
+        name: The table's name in the namespace.
+        catalog: The catalog, `get_catalog()` by default.
+
+    Returns:
+        The table.
+    """
     catalog = catalog or get_catalog()
     spec = TABLES[name]
     catalog.create_namespace_if_not_exists(config.NAMESPACE)
     return catalog.create_table_if_not_exists(spec.identifier, schema=spec.schema)
 
 
-def stored_settings(catalog: Catalog | None = None) -> tuple[int, datetime]:
+def stored_settings(catalog: Catalog | None = None) -> _StoredSettings:
     """Reads back the seed and the first hour that the last reset stored.
+
+    Args:
+        catalog: The catalog, `get_catalog()` by default.
+
+    Returns:
+        The seed and the first hour.
 
     Raises:
         LookupError: When the tables do not exist or carry no settings, so `--reset` is needed.
@@ -147,8 +200,9 @@ def stored_settings(catalog: Catalog | None = None) -> tuple[int, datetime]:
     if not catalog.table_exists(TABLES["observations"].identifier):
         raise LookupError("The tables do not exist: run the load once with --reset")
     properties = load("observations", catalog).properties
-    return int(properties[SEED_PROPERTY]), datetime.fromisoformat(
-        properties[FIRST_HOUR_PROPERTY]
+    return _StoredSettings(
+        int(properties[_SEED_PROPERTY]),
+        datetime.fromisoformat(properties[_FIRST_HOUR_PROPERTY]),
     )
 
 
@@ -158,7 +212,17 @@ def read(
     columns: tuple[str, ...] = ("*",),
     snapshot_id: int | None = None,
 ) -> pd.DataFrame:
-    """Reads rows of a table that match a PyIceberg filter, as a DataFrame."""
+    """Reads rows of a table that match a PyIceberg filter, as a DataFrame.
+
+    Args:
+        name: The table's name in the namespace.
+        row_filter: A PyIceberg filter, every row by default.
+        columns: The columns to read, every column by default.
+        snapshot_id: The snapshot to read, the current one by default.
+
+    Returns:
+        The rows.
+    """
     table = load(name)
     scan = table.scan(
         row_filter=row_filter, selected_fields=columns, snapshot_id=snapshot_id
@@ -167,6 +231,13 @@ def read(
 
 
 def snapshot_id(name: str) -> int | None:
-    """Returns the id of the table's current snapshot, or None when the table holds no data."""
+    """Returns the id of the table's current snapshot, or None when the table holds no data.
+
+    Args:
+        name: The table's name in the namespace.
+
+    Returns:
+        The snapshot id, or None.
+    """
     current = load(name).current_snapshot()
     return current.snapshot_id if current else None

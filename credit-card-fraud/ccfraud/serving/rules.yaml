@@ -1,0 +1,28 @@
+# The fraud rules, in the Handbook's two layers (Chapter 2, Credit card fraud detection system).
+#
+# Blocking rules work on the request alone and run in the scoring client before authorisation: a
+# transaction that matches one is declined and never scored. Scoring rules work on the feature vector and
+# run in the served model: each match gives a fixed score, and the rule with the highest score is the
+# one that fired. A transaction's risk is the higher of the model's score and its rule score.
+#
+# The file is versioned. A request names the version it wants, and the newest is the default. A new
+# version is a new entry, so the version of an earlier alert stays readable. A condition is a pandas
+# expression over the request or the feature columns.
+versions:
+  - id: "1"
+    blocking:
+      # No purchase in the simulation needs 1500: the amounts are lognormal with a mean of 68, so this
+      # declines about one purchase in 1,200 (98 of 122,620 in a run), all of them large.
+      - id: amount_limit
+        when: "amount >= 1500"
+    scoring:
+      # A purchase in another continent less than two hours after the card's last one, the Handbook's
+      # example of a rule an investigator writes. It is a geographic fraud, or a trip's first purchase.
+      - id: far_and_fast
+        when: "distance_km >= 1000 and time_since_last_trans <= 7200"
+        score: 0.9
+      # Four purchases or more in ten minutes without the card present. A legitimate shopping run
+      # stops at four purchases in all, and most of it is made with the card present.
+      - id: online_burst
+        when: "count_10m >= 4 and card_present == 0"
+        score: 0.7

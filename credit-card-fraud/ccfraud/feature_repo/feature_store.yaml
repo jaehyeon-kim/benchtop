@@ -1,0 +1,14 @@
+project: ccfraud
+provider: local
+registry:
+  registry_type: sql
+  path: postgresql+psycopg://user:password@postgres:5432/feast
+  # The server reads the registry again after this many seconds. A cache of 0 reads it for every
+  # request, and concurrent pushes then fail with a duplicate prepared statement in psycopg.
+  cache_ttl_seconds: 60
+offline_store:
+  type: duckdb
+online_store:
+  type: redis
+  connection_string: "valkey:6379,username=user,password=password"
+entity_key_serialization_version: 3

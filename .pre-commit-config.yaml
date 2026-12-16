@@ -31,6 +31,10 @@ repos:
         files: ^air-quality/
         args: [--ignore-missing-imports]
       - id: mypy
+        name: mypy (credit-card-fraud)
+        files: ^credit-card-fraud/
+        args: [--ignore-missing-imports]
+      - id: mypy
         name: mypy (ecommerce-cdc)
         files: ^ecommerce-cdc/
         args: [--ignore-missing-imports]

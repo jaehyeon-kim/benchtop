@@ -124,5 +124,5 @@ A thumbs-down in the app is feedback on the answer's trace. `python -m airq.app.
 - `get_forecast` ends a multi-day answer with the lowest and the highest day, because a small model picks the extreme of several values unreliably. The tool does the comparison.
 - A separate `predictions` table holds what inference stored, so the feature tables stay what the simulation wrote.
 - Traces get their tags after they end, through the MLflow client, because with the OpenTelemetry export on, `mlflow.update_current_trace` finds no active trace. The session id is the exception: it is set while the trace is active.
-- Airflow's container installs, at start, only what the DAGs import and odctl's Airflow image lacks: desflow, dateparser and Pydantic AI. `python -m airq.stack up` writes them to `_AIRFLOW_PIP_DEPS` in `.odctl/.env`, from `_AIRFLOW_PACKAGES` in `airq/stack.py`.
+- odctl's Airflow image has everything the DAGs import, including desflow, dateparser and Pydantic AI, so the container installs nothing at start.
 - The session id of an answer is written as trace metadata (`mlflow.trace.session`) with `mlflow.tracing.context`, which is where MLflow's session features read it.

@@ -31,20 +31,12 @@ You need Docker with about 8 GB of memory for the services, [uv](https://docs.as
 uv venv --python 3.12 .venv          # create .venv
 source .venv/bin/activate            # activate it, in each new shell
 uv pip install -r requirements.txt   # the project's packages and the odctl command
-python -m airq.stack up              # start the services
+odctl up catalog feast mlflow airflow trino telemetry   # start the services
 ```
 
-`airq.stack up` starts the services with [odctl](https://github.com/jaehyeon-kim/odctl), which runs them in Docker, and gives Airflow's container the packages the pipelines need there later. Grafana shows dashboards and alerts for the services. The first start downloads the images and takes several minutes. It ends with:
+`odctl up` starts the services in Docker with [odctl](https://github.com/jaehyeon-kim/odctl), each profile with the profiles it depends on. Airflow's image already has the packages the pipelines need. Grafana shows dashboards and alerts for the services. The first start downloads the images and takes several minutes. It ends with `All requested profiles successfully started!`.
 
-```text
-Ready. Log in with user / password:
-  Airflow   http://127.0.0.1:8085
-  MLflow    http://127.0.0.1:5004
-  Feast UI  http://127.0.0.1:8890/p/airq
-  Grafana   http://127.0.0.1:3004
-```
-
-Open Airflow at [http://127.0.0.1:8085](http://127.0.0.1:8085), MLflow at [http://127.0.0.1:5004](http://127.0.0.1:5004), the Feast UI at [http://127.0.0.1:8890/p/airq](http://127.0.0.1:8890/p/airq) and Grafana at [http://127.0.0.1:3004](http://127.0.0.1:3004). Dates in the data are UTC, and Airflow's pages show your own time zone.
+Log in with user / password. Open Airflow at [http://127.0.0.1:8085](http://127.0.0.1:8085), MLflow at [http://127.0.0.1:5004](http://127.0.0.1:5004), the Feast UI at [http://127.0.0.1:8890/p/airq](http://127.0.0.1:8890/p/airq) and Grafana at [http://127.0.0.1:3004](http://127.0.0.1:3004). Dates in the data are UTC, and Airflow's pages show your own time zone.
 
 ## ML side: forecasts and models
 
@@ -318,7 +310,7 @@ The assistant needs a context of 8192 tokens: the model reads up to that many wo
 OLLAMA_CONTEXT_LENGTH=8192 ollama serve    # in its own terminal
 ollama pull qwen3:4b-instruct              # the assistant
 ollama pull qwen3.5:9b-q4_K_M              # the judge of the evaluation, later
-python -m airq.stack check-models
+python -m airq.stores.check_models
 ```
 
 ```text
@@ -477,7 +469,7 @@ Airflow runs the same pipelines as DAGs, its name for scheduled pipelines, so no
 A DAG announces an asset, a named event, when it finishes, and the DAGs scheduled on that asset start, so no DAG calls another. Registering the features and promoting a version stay commands. Upload the DAGs and turn them on:
 
 ```bash
-python -m airq.stack deploy-dags
+python -m airq.stores.deploy_dags
 ```
 
 ```text
@@ -486,7 +478,7 @@ DAGs listed, with no import errors: airq_assistant_eval, airq_features, airq_inf
 Unpaused: airq_features, airq_training, airq_inference, airq_assistant_eval
 ```
 
-Nothing runs yet. `airq_features` first runs at the next 00:00 UTC and loads the day before it, but never a day after 8 December, the last day of data. The step below starts the other DAGs. Run `python -m airq.stack deploy-dags` again after you change a file in `dags` or `airq`.
+Nothing runs yet. `airq_features` first runs at the next 00:00 UTC and loads the day before it, but never a day after 8 December, the last day of data. The step below starts the other DAGs. Run `python -m airq.stores.deploy_dags` again after you change a file in `dags` or `airq`.
 
 ### Evaluate after every promotion
 
@@ -518,7 +510,7 @@ To run the ML side in Airflow instead of the terminal, clean up first, then star
 
 ```bash
 python -m airq.stores.cleanup
-python -m airq.stack deploy-dags
+python -m airq.stores.deploy_dags
 docker exec airflow airflow dags trigger airq_features --conf '{"n_days": 730, "lag": 2, "seed": 42, "reset": true}'
 python -m airq.stores.feature_store apply v1
 docker exec airflow airflow dags trigger airq_training --conf '{"version": "v1"}'
@@ -588,7 +580,7 @@ Things to try: run Clean up, then follow the ML side again from Load two years o
 | What you see | Cause and fix |
 |---|---|
 | `ModuleNotFoundError: No module named 'airq'` | A command was not run from this folder. `cd` here and use `python -m`. |
-| `airq.stack deploy-dags` stops with an import error | A DAG file failed to load in Airflow. Fix the file and run `python -m airq.stack deploy-dags` again. |
+| `airq.stores.deploy_dags` stops with an import error | A DAG file failed to load in Airflow. Fix the file and run `python -m airq.stores.deploy_dags` again. |
 | The Monitoring tab is empty | No forecasts are stored yet. Run `python -m airq.inference.infer --days 60`. |
 | The Assistant tab says the prompt is not registered | Run `python -m airq.app.prompts register`, then reload the page. |
 | `The model server does not answer at ...` | Ollama is not running. Start it as in [Ask the assistant](#ask-the-assistant). |
@@ -632,7 +624,7 @@ Stop the app with Ctrl+C, then:
 ```bash
 odctl down --all --volumes          # answer y; --volumes also deletes the data
 deactivate
-rm -rf .venv .odctl
+rm -rf .venv
 ```
 
 Ollama and its models stay on your machine.

@@ -7,7 +7,7 @@ variables to its own addresses in odctl's compose file, so one module runs in bo
 import os
 from pathlib import Path
 
-# The folder that holds `airq/`, `dags/` and `.odctl/`.
+# The folder that holds `airq/` and `dags/`.
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 STATION_ID = "syd-01"

@@ -2,7 +2,7 @@
 
 python -m airq.stores.cleanup
 
-It returns the stack to the state straight after `python -m airq.stack up`, so the steps can be
+It returns the stack to the state straight after `odctl up`, so the steps can be
 run again from the start. It removes only this project's objects:
 
 - Airflow: this project's DAG and package files in `s3://airflow/dags`, keeping other projects'

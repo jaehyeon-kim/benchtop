@@ -20,16 +20,24 @@ def _fail(message: str) -> None:
 
 
 def main() -> None:
-    """Checks that Ollama answers, that both models are pulled and that the context is long enough."""
+    """Checks that Ollama answers, that both models are pulled and that the context is long enough.
+
+    A hosted model needs no local server, so only the models on Ollama are checked.
+    """
+    needed = [
+        ollama.model_name(m)
+        for m in (config.ASSISTANT_MODEL, config.JUDGE_MODEL)
+        if ollama.is_ollama(m)
+    ]
+    if not needed:
+        print("Both models are hosted, so there is no local model to check.")
+        return
     try:
         pulled = {m["name"] for m in ollama.api("tags")["models"]}
     except requests.RequestException:
         _fail(
-            f"Ollama does not answer. Start it with: OLLAMA_CONTEXT_LENGTH={_CONTEXT_LENGTH} ollama serve"
+            f"Ollama does not answer. Start it with: OLLAMA_CONTEXT_LENGTH={_CONTEXT_LENGTH} OLLAMA_NUM_PARALLEL=1 ollama serve"
         )
-    needed = [
-        ollama.model_name(m) for m in (config.ASSISTANT_MODEL, config.JUDGE_MODEL)
-    ]
     missing = []
     for name in needed:
         if name not in pulled and f"{name}:latest" not in pulled:
@@ -45,7 +53,7 @@ def main() -> None:
     if context < _CONTEXT_LENGTH:
         _fail(
             f"Ollama serves a context of {context} tokens and the assistant needs {_CONTEXT_LENGTH}. "
-            f"Stop Ollama and start it with: OLLAMA_CONTEXT_LENGTH={_CONTEXT_LENGTH} ollama serve"
+            f"Stop Ollama and start it with: OLLAMA_CONTEXT_LENGTH={_CONTEXT_LENGTH} OLLAMA_NUM_PARALLEL=1 ollama serve"
         )
     print(
         f"Ollama answers, with a context of {context} tokens. Pulled: {', '.join(needed)}"

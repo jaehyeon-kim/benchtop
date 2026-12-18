@@ -11,6 +11,7 @@ from typing import Any
 from mlflow.genai.judges import make_judge
 
 from airq.core import config
+from airq.stores import ollama
 
 _LABELS = Path(__file__).parent / "judge_labels.json"
 _RULE = """You check one rule in an answer about PM2.5 air quality: every PM2.5 value \
@@ -80,15 +81,37 @@ def judge_examples() -> str:
     return "\n\n".join(examples)
 
 
+def mlflow_name(name: str) -> str:
+    """Returns a Pydantic AI model name in MLflow's form, such as `ollama:/qwen3.5:9b-q4_K_M`.
+
+    Args:
+        name: The model name, such as `ollama:qwen3.5:9b-q4_K_M` or `anthropic:claude-sonnet-4-5`.
+
+    Returns:
+        The provider, `:/` and the model.
+    """
+    provider, _, model = name.partition(":")
+    return f"{provider}:/{model.lstrip('/')}"
+
+
 def judge(model: str = config.JUDGE_MODEL):
     """Returns the judge that checks that every value in the answer comes with its day.
 
+    A local judge goes to Ollama with thinking off: a verdict on one sentence took 29 seconds with
+    thinking and 3 without. A hosted judge goes to its provider, with the key from the environment.
+
     Args:
-        model: The judge's MLflow model name.
+        model: The judge's model name, as `AIRQ_JUDGE_MODEL` gives it.
 
     Returns:
         The MLflow judge, named `config.JUDGE_NAME`.
     """
+    local = ollama.is_ollama(model)
+    # A bounded verdict: one judge call that never stops would hold the whole evaluation. A
+    # rationale that lists the values needs more than 300 tokens on a long answer.
+    params: dict = {"temperature": 0, "max_tokens": 800}
+    if local:
+        params["reasoning_effort"] = "none"
     return make_judge(
         name=config.JUDGE_NAME,
         instructions=(
@@ -97,20 +120,13 @@ def judge(model: str = config.JUDGE_MODEL):
             "In the rationale, list each PM2.5 value with the day the answer gives for it, "
             "or 'no day', in under 50 words."
         ),
-        model=model,
+        model=mlflow_name(model),
         # MLflow sends the request to exactly this URL, so it is the full chat path. Without it
         # MLflow uses localhost:11434, which Airflow's container cannot reach.
-        base_url=f"{config.OLLAMA_URL}/chat/completions",
+        base_url=f"{config.OLLAMA_URL}/chat/completions" if local else None,
         feedback_value_type=bool,
         # The verdict follows the listed values. With the verdict first, it contradicted its
         # own rationale on dev answers.
         generate_rationale_first=True,
-        # Thinking off: a verdict on one sentence took 29 seconds with thinking and 3 without.
-        # A bounded verdict: one judge call that never stops would hold the whole evaluation. A
-        # rationale that lists the values needs more than 300 tokens on a long answer.
-        inference_params={
-            "temperature": 0,
-            "reasoning_effort": "none",
-            "max_tokens": 800,
-        },
+        inference_params=params,
     )

@@ -143,7 +143,7 @@ def check_docs_table(doc):
         "Memory (GB)": "memory_gb",
     }
     rows = table_rows(doc)
-    assert len(rows) == 9
+    assert len(rows) == 10
     for row in rows:
         run = kept_run(row["Run"])
         for header, field in columns.items():

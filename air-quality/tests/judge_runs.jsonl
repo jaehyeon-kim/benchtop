@@ -9,3 +9,4 @@
 {"run": "6cb18d6ca9f24bd09b9f048b34c318cb", "date": "2026-12-14", "split": "test", "test_answers": "first", "model": "qwen3.5:9b-q4_K_M", "prompt": 6, "judge": "base", "tpr": 1.0, "tnr": 1.0, "seconds": 3.23, "memory_gb": 5.0}
 {"run": "781402b4b24e488b9338b0327dbbee36", "date": "2026-12-14", "split": "test", "test_answers": "first", "model": "qwen3.5:9b-q4_K_M", "prompt": 6, "judge": "aligned", "tpr": 1.0, "tnr": 0.952, "seconds": 3.0, "memory_gb": 5.0}
 {"run": "81a9e8e6a3274a2c82f1240522ab62e3", "date": "2026-12-14", "split": "test", "test_answers": "rewritten", "model": "qwen3.5:9b-q4_K_M", "prompt": 6, "judge": "base", "tpr": 1.0, "tnr": 1.0, "seconds": 3.0, "memory_gb": 5.0}
+{"run": "0e1b886c9f6b40b087d14bc8698b01bb", "date": "2026-12-19", "split": "test", "test_answers": "rewritten", "model": "qwen3.5:9b-q4_K_M", "prompt": 6, "judge": "aligned", "tpr": 1.0, "tnr": 0.952, "seconds": 2.85, "memory_gb": 5.0}

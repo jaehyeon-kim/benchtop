@@ -11,7 +11,8 @@ run again from the start. It removes only this project's objects:
   traces and artifact files of the two experiments. The experiments stay, empty, because MLflow
   does not let a deleted experiment's name be used again.
 - Feast: the project's entities and views, and their version history.
-- Iceberg: every table in the namespace, the namespace, and their files.
+- Iceberg: every table in the namespace, the namespace, and their files, and the namespace
+  `feast`, where Feast writes a training set's rows, when it is empty.
 
 Airflow goes first, so no scheduled run writes while the rest is removed. A part that is already
 gone is skipped, so running it twice is safe.
@@ -149,6 +150,11 @@ def _remove_iceberg() -> None:
         catalog.drop_table(identifier)
     if catalog.namespace_exists(config.NAMESPACE):
         catalog.drop_namespace(config.NAMESPACE)
+    # Feast drops the entity tables it writes, but leaves their namespace. Another project may
+    # write there too, so the namespace goes only when it is empty.
+    schema = feature_store.ENTITY_SCHEMA
+    if catalog.namespace_exists(schema) and not catalog.list_tables(schema):
+        catalog.drop_namespace(schema)
     files = _delete_prefix(config.WAREHOUSE_BUCKET, f"{config.NAMESPACE}/")
     print(f"Iceberg: dropped {len(tables)} tables and deleted {files} files")
 

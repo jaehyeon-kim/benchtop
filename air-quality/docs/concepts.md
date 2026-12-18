@@ -55,11 +55,11 @@ Should the model use past PM2.5 readings as an input? `python -m airq.training.s
 
 ```text
       inputs   mae  kept
-     weather 2.984  True
-+ is_weekend 1.225  True
-+ pm2_5_lag1 1.216 False
-+ pm2_5_lag2 1.156 False
-+ pm2_5_lag3 1.191 False
+     weather 3.072  True
++ is_weekend 1.233  True
++ pm2_5_lag1 1.229 False
++ pm2_5_lag2 1.153 False
++ pm2_5_lag3 1.190 False
 ```
 
 - **The weekend flag** cuts the error by more than half. The simulation adds 3 µg/m³ on weekdays and removes 3 at weekends, and the weather cannot show that.
@@ -70,16 +70,16 @@ The second part answers a narrower question. A forecast N days ahead can use, at
 
 ```text
  lead_days  without_lag  with_lag
-         1        1.262     1.261
-         2        1.277     1.232
-         3        1.455     1.448
-         4        1.526     1.503
-         5        1.659     1.664
-         6        1.975     1.828
-         7        1.792     1.798
+         1        1.209     1.221
+         2        1.315     1.302
+         3        1.451     1.401
+         4        1.574     1.501
+         5        1.607     1.554
+         6        1.945     1.831
+         7        1.890     1.798
 ```
 
-The reading lowers the error by 0.15 at 6 days ahead and changes it by 0.05 or less at every other lead. Leaving past readings out keeps one model for every lead, and a missing or late reading cannot stop a forecast. The error is lowest one day ahead and higher further ahead, because the weather forecast's error grows with the lead. No model can get below 0.86, the error that the simulation's random noise leaves (`world.noise_floor_mae()`).
+The reading lowers the error by at most 0.11, at 6 days ahead, and raises it a little at 1 day ahead. Leaving past readings out keeps one model for every lead, and a missing or late reading cannot stop a forecast. The error is lowest one day ahead and higher further ahead, because the weather forecast's error grows with the lead. No model can get below 0.86, the error that the simulation's random noise leaves (`world.noise_floor_mae()`).
 
 The sweep is also a run named `feature-sweep` in MLflow's experiment `airq-pm25`, with a chart of both parts.
 
@@ -87,7 +87,7 @@ The sweep is also a run named `feature-sweep` in MLflow's experiment `airq-pm25`
 
 The assistant is a language model that answers by calling four functions, `get_forecast`, `compare_forecast`, `get_observed` and `get_model_error`, and putting what they return into a sentence. The functions read the tables and do the arithmetic, so a wrong answer is fixed in a function or in the prompt, not by a larger model. They take days as the user wrote them (`tomorrow`, `next Saturday`) and read today's date from the agent's dependency, which lets an evaluation record fix the date. The code is in `airq/app/assistant.py`.
 
-- The model runs on Ollama on your machine. `AIRQ_MODEL` is a Pydantic AI model name, so a larger local model or a hosted one is a change to one setting. Nothing calls an external service unless you set it.
+- The model runs on Ollama on your machine. `AIRQ_MODEL` and `AIRQ_JUDGE_MODEL` are Pydantic AI model names, so a larger local model or a hosted one is a change to one setting, and the project turns the judge's name into MLflow's form itself. Nothing calls an external service unless you set it.
 - The system prompt is a registered prompt. The app loads the version that the alias `production` points at, so moving the alias changes the prompt with no code change.
 - Every answer is a trace in MLflow: the model calls and the tool calls. The same trace goes to Tempo, which `telemetry` runs, over OpenTelemetry.
 
@@ -102,7 +102,7 @@ An evaluation runs the assistant over a dataset of questions and scores each ans
 - A **judge** is a language model that scores what code cannot, here whether the answer names the day with each value. It is built with MLflow's `make_judge` and runs in `mlflow.genai.evaluate` with the code scorers, so each verdict is stored on the answer's trace. Its prompt states the rule, then gives the train answers of `judge_labels.json` as examples. It runs on `qwen3.5:9b-q4_K_M` with thinking off, which holds about 5 GB beside the assistant. The code is `judge` in `airq/app/judge.py`.
 - A **judge check** compares the judge's verdicts with labels known by construction before its score is trusted (`airq/app/judge_check.py`). It reports the true positive rate (the share of pass answers the judge passes) and the true negative rate (the share of fail answers it fails), not accuracy, because a judge that passes every answer has an accuracy of 0.5 on a balanced set, but a true negative rate of 0. On the test answers, which the prompt work never used and which use sentence forms the train and dev answers do not, both rates are 1.0, above the 0.80 a check needs before it may decide anything. [Judge](judge.md) explains the labels, the split and each version of the prompt.
 - A **corrected pass rate** removes the judge's known errors from its pass rate. With the true positive rate TPR and the true negative rate TNR from test, the corrected rate is (raw + TNR − 1) ÷ (TPR + TNR − 1), the Rogan-Gladen formula. `judgy` computes it and resamples the test verdicts for a 95% interval, and `run` and `report` print it.
-- The **gate** compares two evaluation runs question by question and refuses a version that did not improve. `assert_improved` runs McNemar's test on the pairs of answers one version got right and the other got wrong, and needs p below 0.05. With too few questions the gate cannot accept even a better version, so the dataset has 56 questions, 7 on each of 8 dates, of 6 kinds. The gate is on `value_correct` only. `tool_called` has too few differing pairs for any version to pass: with 4 pairs all one way, p is 0.125, never below 0.05, so gating on it would block every version. The judge passes its check, but the gate asks every gated scorer to improve, and the judge already passes nearly every answer of version 1 (0.982 in the README's gate output), so gating on it would block version 2. The margin on `value_correct` is also small: with 5 differing pairs all one way p is 0.0625 and the gate fails, so a better prompt needs to change at least 6 answers.
+- The **gate** compares two evaluation runs question by question and refuses a version that did not improve. `assert_improved` runs McNemar's test on the pairs of answers one version got right and the other got wrong, and needs p below 0.05. With too few questions the gate cannot accept even a better version, so the dataset has 56 questions, 7 on each of 8 dates, of 6 kinds. The gate is on `value_correct` only. `tool_called` has too few differing pairs for any version to pass: in the README's gate output it has 5 pairs all one way, and p is 0.062, not below 0.05, so gating on it would block every version. The judge passes its check, but the gate asks every gated scorer to improve, and the judge already passes every answer of version 1 (1.000 in the README's gate output), so gating on it would block version 2. The margin on `value_correct` is also small: with 5 differing pairs all one way p is 0.0625 and the gate fails, so a better prompt needs to change at least 6 answers.
 
 A thumbs-down in the app is feedback on the answer's trace. `python -m airq.app.feedback merge` adds the rejected questions to the dataset. Each gets its kind, tool and days from the words of the question, and its expected value is read from the tables when it is scored, like every other record. A question the tables cannot answer, such as one that names no day, becomes an `unanswerable` record, and a correct answer declines to give a value.
 

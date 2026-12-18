@@ -4,13 +4,14 @@
     python -m airq.stores.feature_store apply v1    # register entities and the weather view
     python -m airq.stores.feature_store apply v2    # add the calendar view
 
-Feast is offline only here: the registry is in PostgreSQL, the offline store is DuckDB reading
-Iceberg in the caller's process, and no online store is used.
+Feast is offline only here: the registry is in PostgreSQL, the offline store reads the Iceberg
+tables through odctl's Trino, and no online store is used.
 """
 
 import argparse
 import warnings
 from datetime import timedelta
+from typing import Any
 
 import pandas as pd
 from feast import (
@@ -24,8 +25,8 @@ from feast import (
     ValueType,
 )
 from feast.diff.registry_diff import FeastObjectType, TransitionType
-from feast.infra.data_sources.contrib.iceberg_catalog.iceberg_source import (
-    IcebergSource,
+from feast.infra.offline_stores.contrib.trino_offline_store.trino_source import (
+    TrinoSource,
 )
 from feast.on_demand_feature_view import on_demand_feature_view
 from feast.repo_contents import RepoContents
@@ -33,8 +34,11 @@ from feast.repo_operations import apply_total_with_repo_instance
 from feast.types import Float64, Int64, UnixTimestamp
 
 from airq.core import config
+from airq.stores import iceberg
 
 _VERSIONS = ("v1", "v2")
+# The schema of Trino's `iceberg` catalog where Feast writes a training set's entity rows, its default.
+ENTITY_SCHEMA = "feast"
 
 # Feast warns that on-demand views do not scale for large offline reads. The calendar view reads
 # one day for each row, so the warning does not apply here.
@@ -55,14 +59,10 @@ lead = Entity(
     description="How many days before the day the forecast was issued, from 1 to 7",
 )
 
-_daily_weather = IcebergSource(
+# Trino runs the point-in-time join, so the caller never holds the whole table in memory.
+_daily_weather = TrinoSource(
     name="daily_weather",
-    # An empty warehouse and the catalog name `odctl` make PyIceberg read the catalog's address
-    # and credentials from the PYICEBERG_CATALOG__ODCTL__* variables (odctl's `feast` notes).
-    warehouse="",
-    namespace=config.NAMESPACE,
-    table="daily_weather",
-    catalog_name=config.CATALOG_NAME,
+    table=f"{config.NAMESPACE}.daily_weather",
     timestamp_field="day",
 )
 
@@ -103,8 +103,24 @@ def _calendar_v2(inputs: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+def trino_offline_store() -> dict:
+    """Returns the offline store: Trino's `iceberg` catalog, at the address of the calling process.
+
+    Feast writes each training set's entity rows to a table in the `feast` schema of the catalog and
+    drops it after the read. `apply` creates the schema.
+    """
+    return {
+        "type": "trino",
+        "host": config.TRINO_HOST,
+        "port": config.TRINO_PORT,
+        "catalog": "iceberg",
+        "user": "user",
+        "connector": {"type": "iceberg", "file_format": "parquet"},
+    }
+
+
 def _repo_config() -> RepoConfig:
-    """Returns the repository configuration: PostgreSQL registry, DuckDB offline store, no online store."""
+    """Returns the repository configuration: PostgreSQL registry, Trino offline store, no online store."""
     return RepoConfig(
         project=config.FEAST_PROJECT,
         provider="local",
@@ -113,7 +129,7 @@ def _repo_config() -> RepoConfig:
             "path": config.FEAST_REGISTRY,
             "cache_ttl_seconds": 0,
         },
-        offline_store={"type": "duckdb"},
+        offline_store=trino_offline_store(),
         online_store=None,
         entity_key_serialization_version=3,
     )
@@ -176,6 +192,30 @@ def _is_unchanged_of_ours(diff) -> bool:
     return is_unchanged and is_entity_or_view and diff.name != "__dummy"
 
 
+def _only_source_time_changed(diff) -> bool:
+    """Returns whether a view's only change is the time stamped on its source when it was built.
+
+    Each process builds the Trino source anew, and Feast stamps every data source with the time it
+    was built and compares that stamp inside the view's `batch_source`. So a view that nothing
+    changed would show as updated on every plan.
+    """
+    if diff.transition_type != TransitionType.UPDATE or [
+        p.property_name for p in diff.feast_object_property_diffs
+    ] != ["batch_source"]:
+        return False
+    # The values are DataSourceProto messages, though Feast annotates them as strings.
+    sources: list[Any] = []
+    for value in (
+        diff.feast_object_property_diffs[0].val_existing,
+        diff.feast_object_property_diffs[0].val_declared,
+    ):
+        copy: Any = type(value)()
+        copy.CopyFrom(value)
+        copy.ClearField("meta")
+        sources.append(copy)
+    return sources[0] == sources[1]
+
+
 def plan(version: str) -> str:
     """Returns what applying a version would change in the registry, and changes nothing.
 
@@ -192,6 +232,10 @@ def plan(version: str) -> str:
         ValueError: When the version is not `v1` or `v2`.
     """
     registry_diff, _, _ = get_store().plan(repo_contents(version))
+    for diff in registry_diff.feast_object_diffs:
+        if _only_source_time_changed(diff):
+            diff.transition_type = TransitionType.UNCHANGED
+            diff.feast_object_property_diffs = []
     # Feast builds the diff from sets, so its order changes between runs. Sort it, project first,
     # so every run prints the same lines in the same order.
     registry_diff.feast_object_diffs.sort(key=_project_first)
@@ -205,9 +249,9 @@ def plan(version: str) -> str:
 def _apply(version: str) -> None:
     """Registers a version's objects. Feast prints a `Deploying infrastructure for` line, not the diff."""
     store = get_store()
-    # Feast's check of an Iceberg source calls the REST catalog at the address stored in the
-    # source. The source has none, so one registry serves your machine and Airflow's container,
-    # and PyIceberg takes the address from the environment of whichever reads the table.
+    iceberg.get_catalog().create_namespace_if_not_exists(ENTITY_SCHEMA)
+    # Feast's check of a Trino source queries its table, which does not exist yet when apply runs
+    # while Airflow's first load is still running, so the check is skipped.
     apply_total_with_repo_instance(
         store,
         config.FEAST_PROJECT,

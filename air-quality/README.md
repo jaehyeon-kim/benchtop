@@ -25,16 +25,19 @@ To start again at any point, [Clean up](#clean-up) removes everything the projec
 
 ## Quick start
 
-You need Docker with about 8 GB of memory for the services, [uv](https://docs.astral.sh/uv/) and Python 3.12. The assistant later needs [Ollama](https://ollama.com) and about 9 GB more, as its model and the judge hold 3.9 and 5.0 GB when loaded together (`tests/ollama_memory.json` keeps the reading). Run every command from this folder.
+From an empty stack to the last step, this README takes about 19 minutes after `odctl up`: the ML side about 2 minutes, the AI side about 9 and the Airflow section about 8, not counting the first download of the images or of the models. Each command that runs for more than a minute says how long it takes.
+
+You need Docker with about 9 GB of memory for the services, [uv](https://docs.astral.sh/uv/) and Python 3.12. The services took 7.7 GiB at the peak of the run here until the Airflow section, and 8.7 GiB in it. The assistant later needs [Ollama](https://ollama.com) and about 9 GB more, as its model and the judge hold 3.9 and 5.0 GB when loaded together (`tests/ollama_memory.json` keeps the reading). Run every command from this folder.
 
 ```bash
 uv venv --python 3.12 .venv          # create .venv
 source .venv/bin/activate            # activate it, in each new shell
 uv pip install -r requirements.txt   # the project's packages and the odctl command
 odctl up catalog feast mlflow airflow trino telemetry   # start the services
+docker stop feast-serve feast-vector feast-registry mlflow-serve
 ```
 
-`odctl up` starts the services in Docker with [odctl](https://github.com/jaehyeon-kim/odctl), each profile with the profiles it depends on. Airflow's image already has the packages the pipelines need. Grafana shows dashboards and alerts for the services. The first start downloads the images and takes several minutes. It ends with `All requested profiles successfully started!`.
+`odctl up` starts the services in Docker with [odctl](https://github.com/jaehyeon-kim/odctl), each profile with the profiles it depends on. Airflow's image already has the packages the pipelines need. Grafana shows dashboards and alerts for the services. The first start downloads the images and takes several minutes. Later starts take about a minute. It ends with `All requested profiles successfully started!`. `docker stop` then stops four containers that the profiles start and this project never uses: Feast's feature server, its vector search server and its registry server, and MLflow's model server. They held 1.0 GiB here.
 
 Log in with user / password. Open Airflow at [http://127.0.0.1:8085](http://127.0.0.1:8085), MLflow at [http://127.0.0.1:5004](http://127.0.0.1:5004), the Feast UI at [http://127.0.0.1:8890/p/airq](http://127.0.0.1:8890/p/airq) and Grafana at [http://127.0.0.1:3004](http://127.0.0.1:3004). Dates in the data are UTC, and Airflow's pages show your own time zone.
 
@@ -159,9 +162,9 @@ MLflow prints log lines and warnings above the result, here and in later steps; 
 
 ```text
 model version 1 is the champion
-mae              2.914
-rmse             3.569
-r2               0.181
+mae              2.992
+rmse             3.670
+r2               0.134
 baseline_mae     3.680
 baseline_rmse    4.818
 baseline_r2     -0.493
@@ -173,7 +176,7 @@ The scores come from the last 20 percent of the days, which the model never saw:
 - RMSE, the root mean squared error, weighs large errors more.
 - R2 is the share of the day-to-day variation the model explains: 1 is perfect, and 0 is no better than always predicting the average.
 
-The baseline is the forecast that needs no model, "tomorrow equals today". Its R2 is below 0, because yesterday's level is a worse guess than the average. Version 1 beats it, but an R2 of 0.181 means it explains little. The champion is the version users get.
+The baseline is the forecast that needs no model, "tomorrow equals today". Its R2 is below 0, because yesterday's level is a worse guess than the average. Version 1 beats it, but an R2 of 0.134 means it explains little. The champion is the version users get.
 
 ### Forecast and score
 
@@ -189,7 +192,7 @@ python -m airq.inference.infer --hindcast
 7 predictions for 1 as-of date(s), model versions [1]
 420 predictions for 60 as-of date(s), model versions [1]
  model_version  predictions   mae  rmse
-             1          392 2.978 3.694
+             1          392 2.949 3.649
 ```
 
 Version 1 is off by about 3 µg/m³, as in its test. Only forecasts for days that have been measured count, so 392 of the 420 are scored.
@@ -243,9 +246,9 @@ python -m airq.training.train --version v2
 
 ```text
 model version 2 is the challenger
-mae              1.249
-rmse             1.486
-r2               0.859
+mae              1.223
+rmse             1.448
+r2               0.866
 baseline_mae     3.742
 baseline_rmse    4.890
 baseline_r2     -0.525
@@ -280,8 +283,8 @@ python -m airq.inference.infer --hindcast
 ```text
 840 predictions for 60 as-of date(s), model versions [1, 2]
  model_version  predictions   mae  rmse
-             1          392 3.017 3.751
-             2          392 1.579 2.046
+             1          392 2.973 3.674
+             2          392 1.578 2.065
 ```
 
 Both are scored on the same forecasts, and version 2's error is half of version 1's. Version 1's figures differ a little from the first hindcast, because the 60 days now end two days later.
@@ -302,14 +305,26 @@ The Monitoring tab shows the same scores by day and by days ahead. Leave the app
 
 ### Ask the assistant
 
-A table of forecasts answers few of the questions people ask, such as "will the weekend be cleaner?". The assistant answers them in words. It is a small language model that answers by calling four functions over the forecast tables. It runs on Ollama, a server that runs language models on your machine.
+A table of forecasts answers few of the questions people ask, such as "will the weekend be cleaner?". The assistant answers them in words. It is a small language model that answers by calling four functions over the forecast tables.
 
-The assistant needs a context of 8192 tokens: the model reads up to that many word pieces at once, the prompt, the question and the functions' replies together. The runs here used Ollama 0.40.21. Start Ollama with that context in its own terminal, pull the two models (2.5 GB and 6.6 GB), and check them:
+The runs here used two local models on [Ollama](https://ollama.com), a server that runs language models on your machine: `qwen3:4b-instruct` is the assistant, set by `AIRQ_MODEL`, and `qwen3.5:9b-q4_K_M` is the judge of the evaluation, set by `AIRQ_JUDGE_MODEL`. To use a cloud model instead, set either variable to the provider and the model, such as `anthropic:claude-sonnet-4-5`, and put the provider's key in its usual variable, such as `ANTHROPIC_API_KEY`. A provider other than OpenAI also needs its Pydantic AI extra, such as `uv pip install 'pydantic-ai-slim[anthropic]==2.79.0'`. The figures below are from the local models.
+
+<details>
+<summary>Run the models on your machine with Ollama</summary>
+
+The assistant needs a context of 8192 tokens: the model reads up to that many word pieces at once, the prompt, the question and the functions' replies together. The runs here used Ollama 0.40.21. Always start Ollama with that context set. Without it, Ollama picks a context from your machine's memory: on a Mac with 64 GB it is 262,144 tokens, and `qwen3:4b-instruct` then takes 42.5 GB instead of about 4 GB. `OLLAMA_NUM_PARALLEL=1` makes Ollama answer one request at a time, which the measured times assume. Start Ollama in its own terminal and pull the two models (2.5 GB and 6.6 GB):
 
 ```bash
-OLLAMA_CONTEXT_LENGTH=8192 ollama serve    # in its own terminal
+OLLAMA_CONTEXT_LENGTH=8192 OLLAMA_NUM_PARALLEL=1 ollama serve   # in its own terminal
 ollama pull qwen3:4b-instruct              # the assistant
 ollama pull qwen3.5:9b-q4_K_M              # the judge of the evaluation, later
+```
+
+</details>
+
+Check the models. A cloud model needs no check, so only the models on Ollama are checked:
+
+```bash
 python -m airq.stores.check_models
 ```
 
@@ -329,13 +344,13 @@ python -m airq.app.assistant 'Which model has been more accurate over the last 3
 
 ```text
 prompt version 1 registered, production points at it
-Tomorrow, Thursday 2026-12-10, the forecast PM2.5 is 12.5 micrograms per cubic metre.
-Yesterday's measured PM2.5 was 17.7 micrograms per cubic metre.
-Saturday will have cleaner air than Sunday, as its PM2.5 level of 15.7 micrograms per cubic metre is 0.8 higher than Sunday's 14.9 micrograms per cubic metre.
-I cannot determine which model has been more accurate over the last 30 days because none of the available tools provide information about model accuracy or comparisons over time.
+Tomorrow, Thursday 2026-12-10, the forecast PM2.5 is 13.0 micrograms per cubic metre.
+Yesterday, PM2.5 was 17.7 micrograms per cubic metre.
+Saturday will have slightly worse air than Sunday, with a PM2.5 level of 14.6 micrograms per cubic metre compared to Sunday's 14.0 micrograms per cubic metre.
+The champion model (version 2) has been more accurate over the last 30 days, with a mean absolute error of 1.49 micrograms per cubic metre, compared to the challenger model (version 1) with an error of 2.88 micrograms per cubic metre.
 ```
 
-Each answer is followed by a `trace` line, left out here. The first two answers are right. The third contradicts itself, since 15.7 is the higher value, and the fourth gives up though a function for it exists. The rest of this section measures these mistakes and fixes them.
+Each answer is followed by a `trace` line, left out here. All four answers are right, but four answers say little about a prompt. The rest of this section measures the answers over many questions and improves them.
 
 ### Read a trace
 
@@ -364,9 +379,9 @@ python -m airq.app.evaluation run --prompt 1
 
 ```text
 dataset airq-assistant-questions: 56 records
-run 25048c99a0be4d688d81e97299a9cb05
-{'value_correct': 0.821, 'tool_called': 1.0, 'names_day_and_value': 0.982, 'questions': 56, 'latency_seconds': 4.02, 'tokens': 1454}
-names_day_and_value corrected for the judge's test rates (TPR 1.0, TNR 1.0): 0.982, 95% interval 0.982 to 0.982, from 0.982 on 56 answers
+run c06a163f4a174e44b5393659e63ed59e
+{'tool_called': 0.911, 'value_correct': 0.893, 'names_day_and_value': 1.0, 'questions': 56, 'latency_seconds': 2.71, 'tokens': 1742}
+names_day_and_value is not corrected: the judge has no check on test yet, see judge-check
 ```
 
 Three scorers mark each answer:
@@ -375,7 +390,7 @@ Three scorers mark each answer:
 - `tool_called`: the right function ran.
 - `names_day_and_value`: a judge, a second language model, checks that each value comes with its day. A judge can misread an answer, so [Check the judge](#check-the-judge) measures how often it does before its score is used.
 
-Version 1 gets 46 of 56 values right. The latency, in seconds per answer, depends on your machine. The `run` line names the evaluation's run in MLflow, and its id differs on every run. The last line is the judge's pass rate corrected for how often the judge errs, which [Check the judge](#check-the-judge) explains. These runs were made after a judge check on test, so until you check the judge yourself, that line says instead that the rate is not corrected.
+Version 1 gets 50 of 56 values right and calls the right function for 51. The latency, in seconds per answer, depends on your machine. The `run` line names the evaluation's run in MLflow, and its id differs on every run. The last line says that the judge's pass rate is not corrected for how often the judge errs, because the judge has not been checked yet; [Check the judge](#check-the-judge) does that.
 
 ### Gate prompt version 2
 
@@ -389,22 +404,24 @@ python -m airq.app.evaluation gate --candidate 2 --baseline 1
 
 ```text
 prompt version 2 holds the rules
-run c6bf1b613df64f818b18257b333b5bd0
-{'tool_called': 1.0, 'value_correct': 0.982, 'names_day_and_value': 1.0, 'questions': 56, 'latency_seconds': 4.98, 'tokens': 1801}
-names_day_and_value corrected for the judge's test rates (TPR 1.0, TNR 1.0): 1.0, 95% interval 1.0 to 1.0, from 1.0 on 56 answers
+run ec04b9ddc32f479a8b9affcdda75acbd
+{'tool_called': 1.0, 'value_correct': 1.0, 'names_day_and_value': 1.0, 'questions': 56, 'latency_seconds': 3.39, 'tokens': 2085}
+names_day_and_value is not corrected: the judge has no check on test yet, see judge-check
              scorer  baseline_mean  candidate_mean  changed  p_value
-names_day_and_value          0.982           1.000        1    1.000
-        tool_called          1.000           1.000        0    1.000
-      value_correct          0.821           0.982        9    0.004
+names_day_and_value          1.000             1.0        0    1.000
+        tool_called          0.911             1.0        5    0.062
+      value_correct          0.893             1.0        6    0.031
 gate passed: production now points at prompt version 2
 ```
 
-`value_correct` rose from 0.821 to 0.982. Nine answers changed, all from wrong to right. McNemar's test, which looks only at the answers that changed, gives p = 0.004, below the 0.05 the gate needs. [Concepts](docs/concepts.md#evaluation) explains the test and why the gate looks at `value_correct` alone. Ask the four questions again: the answers to the third and fourth are now right, with no code change.
+`value_correct` rose from 0.893 to 1.0. Six answers changed, all from wrong to right. McNemar's test, which looks only at the answers that changed, gives p = 0.031, below the 0.05 the gate needs. [Concepts](docs/concepts.md#evaluation) explains the test and why the gate looks at `value_correct` alone. Ask the third and fourth questions again:
 
 ```text
-Saturday will have worse air than Sunday, as Saturday's PM2.5 level of 15.7 micrograms per cubic metre is higher than Sunday's 14.9 micrograms per cubic metre.
-The champion (model version 2) has been more accurate over the last 30 days, with a mean absolute error of 1.47, compared to the challenger (model version 1) with a mean absolute error of 3.16.
+Saturday will have cleaner air than Sunday, as its PM2.5 level of 14.6 micrograms per cubic metre is 0.6 higher than Sunday's 14.0 micrograms per cubic metre.
+The champion (model version 2) has been more accurate over the last 30 days, with a mean absolute error of 1.49, compared to the challenger (model version 1) at 2.88.
 ```
+
+The fourth answer is still right. The third now contradicts itself, since 14.6 is the higher value, although version 2 got every comparison in the evaluation right. A small model still makes mistakes that 56 questions do not catch, and [Turn a thumbs down into a test](#turn-a-thumbs-down-into-a-test) shows how such an answer becomes a new question in the set.
 
 Reload the app's page. The Assistant tab now uses version 2, with a thumbs up and a thumbs down on each answer:
 
@@ -431,7 +448,7 @@ python -m airq.app.evaluation report --prompt 2
 ```
 
 ```text
-{'tool_called': 1.0, 'value_correct': 0.982, 'names_day_and_value': 1.0, 'questions': 56, 'latency_seconds': 4.98, 'tokens': 1801}
+{'tool_called': 1.0, 'value_correct': 1.0, 'names_day_and_value': 1.0, 'questions': 56, 'latency_seconds': 3.39, 'tokens': 2085}
 names_day_and_value corrected for the judge's test rates (TPR 1.0, TNR 1.0): 1.0, 95% interval 1.0 to 1.0, from 1.0 on 56 answers
 ```
 
@@ -448,8 +465,8 @@ python -m airq.app.feedback merge
 ```
 
 ```text
-Thursday 2026-12-10 has the cleanest air with a PM2.5 level of 12.5 micrograms per cubic metre.
-sent a thumbs down on tr-1ab725cdac52e34943cf1ebb35414daf
+Thursday 2026-12-10 has the cleanest air with a PM2.5 level of 13.0 micrograms per cubic metre.
+sent a thumbs down on tr-96f7c356cb6e4e179270a23abcfb1fdc
 merged 1 rejected question into airq-assistant-questions
 ```
 
@@ -473,12 +490,14 @@ python -m airq.stores.deploy_dags
 ```
 
 ```text
-DAG files uploaded: 36
+DAG files uploaded: 42
 DAGs listed, with no import errors: airq_assistant_eval, airq_features, airq_inference, airq_training
 Unpaused: airq_features, airq_training, airq_inference, airq_assistant_eval
 ```
 
 Nothing runs yet. `airq_features` first runs at the next 00:00 UTC and loads the day before it, but never a day after 8 December, the last day of data. The step below starts the other DAGs. Run `python -m airq.stores.deploy_dags` again after you change a file in `dags` or `airq`.
+
+`airq_assistant_eval` uses the local Ollama models. odctl passes Airflow only the address of the model server on your machine, so for a cloud model run `python -m airq.stores.airflow set-model` from a shell where `AIRQ_MODEL`, `AIRQ_JUDGE_MODEL` and the provider's key are set. It stores them in the Airflow Variable `airq_model_secret`, whose value Airflow hides, and the DAG reads it before it calls a model. Airflow's image has Pydantic AI with only its OpenAI extra, so another provider's extra is added when the container starts: `_AIRFLOW_PIP_DEPS='pydantic-ai-slim[anthropic]==2.79.0' odctl recreate airflow`. Run `set-model` again from a shell with neither model set to go back to the local models.
 
 ### Evaluate after every promotion
 
@@ -492,13 +511,13 @@ python -m airq.stores.model_registry promote
 {'champion': 1, 'challenger': 2}
 ```
 
-`promote` announces `airq_models`, so `airq_inference` forecasts with the new champion and `airq_assistant_eval` follows. The evaluation takes about 2 minutes and appears among the assistant's runs at [http://127.0.0.1:5004/#/experiments/2/runs](http://127.0.0.1:5004/#/experiments/2/runs). `python -m airq.app.evaluation report --prompt 2` prints its scores. Its `value_correct` can be a little under 1.0, for example 0.965 (55 of 57), because a small model does not answer the same way every time. Promote again to make version 2 the champion:
+`promote` announces `airq_models`, so `airq_inference` forecasts with the new champion and `airq_assistant_eval` follows. The evaluation takes about 3 and a half minutes and appears among the assistant's runs at [http://127.0.0.1:5004/#/experiments/2/runs](http://127.0.0.1:5004/#/experiments/2/runs). `python -m airq.app.evaluation report --prompt 2` prints its scores. Its `value_correct` can be a little under 1.0, for example 0.965 (55 of 57), because a small model does not answer the same way every time. Promote again to make version 2 the champion:
 
 ```bash
 python -m airq.stores.model_registry promote
 ```
 
-![Airflow's runs of airq_assistant_eval, both started by an asset and both successful, 2 minutes 12 seconds and 2 minutes 5 seconds](images/airflow-eval-runs.png)
+![Airflow's runs of airq_assistant_eval, both started by an asset and both successful, 3 minutes 30 seconds each](images/airflow-eval-runs.png)
 
 Airflow's assets page, [http://127.0.0.1:8085/assets](http://127.0.0.1:8085/assets), shows each asset's last event:
 
@@ -527,8 +546,8 @@ python -m airq.stores.model_registry promote
 ## Going further
 
 - **Which inputs matter.** `python -m airq.training.sweep` adds one input at a time and keeps it only when the error falls. The weekend flag cuts the error by more than half, and yesterday's PM2.5 lowers it by less than 1%. [Concepts](docs/concepts.md#which-inputs-matter) has its output.
-- **Another model.** The assistant runs on `qwen3:4b-instruct` and the judge on `qwen3.5:9b-q4_K_M`. To try another model, set `AIRQ_MODEL` to a Pydantic AI model name: `ollama:<tag>` after `ollama pull <tag>`, or a hosted model, such as `anthropic:<model>` after installing `pydantic-ai-slim[anthropic]`. For the judge, set `AIRQ_JUDGE_MODEL` to an MLflow model name, such as `ollama:/<tag>`, and check it again with `judge-check`, first on `--split dev`, then once on `--split test`.
-- **Align the judge.** MLflow's `align()` improves a judge from people's labels on its traces. `python -m airq.app.evaluation judge-check --split test --align` takes the traces of the newest check on dev, puts each dev label on its trace as a person's feedback, aligns the judge on them, and checks the aligned judge on test. It needs an embedding model: `ollama pull qwen3-embedding:0.6b`, or another set in `AIRQ_EMBEDDING_MODEL`. Here the aligned judge scored lower on the first test answers than the judge itself, so it is not used; [Judge](docs/judge.md#alignment) has the result.
+- **Another judge.** To try another judge, set `AIRQ_JUDGE_MODEL` as for the assistant, a local `ollama:<tag>` after `ollama pull <tag>` or a cloud model, and check it again with `judge-check`, first on `--split dev`, then once on `--split test`.
+- **Align the judge.** MLflow's `align()` improves a judge from people's labels on its traces. `python -m airq.app.evaluation judge-check --split test --align` takes the traces of the newest check on dev, puts each dev label on its trace as a person's feedback, aligns the judge on them, and checks the aligned judge on test. It needs an embedding model: `ollama pull qwen3-embedding:0.6b`, or another set in `AIRQ_EMBEDDING_MODEL`. `AIRQ_ALIGN_MODEL` sets the model that writes the judge's guidelines, by default `qwen3:4b-instruct` for a local judge and the judge itself for a hosted one. It takes about 4 minutes. Here the aligned judge passed one fail answer, a TNR of 0.952 against the judge's 1.0, so it is not used; [Judge](docs/judge.md#alignment) has the result.
 - **Pipeline durations.** Grafana's Airflow dashboard at [http://127.0.0.1:3004/d/odctl-airflow](http://127.0.0.1:3004/d/odctl-airflow) shows the average duration of each pipeline's successful runs in the time range you pick. The panel adds up the increase in Airflow's run counts, so the first run of each pipeline after Airflow starts is not counted, and a pipeline with only that run shows no value.
 
   ![Grafana's Airflow dashboard over the last hour: airq_features averaged 2.09 seconds and airq_inference 6.53 seconds, and airq_training shows no value](images/grafana-airflow-tasks.png)
@@ -597,7 +616,7 @@ python -m pytest tests
 ```
 
 ```text
-91 passed, 2 warnings
+94 passed, 2 warnings
 ```
 
 The two warnings come from MLflow and Ibis, libraries the project uses, about their own deprecated calls. The tests check, for example, that the simulation gives the same values for the same seed and day, that a forecast fails instead of predicting from missing values, that two versions are scored on the same forecasts, that the scorers pass and fail the answers they should, and that the judge check keeps every disagreement and corrects the pass rate, with a scripted judge in place of the model.
@@ -609,7 +628,7 @@ The two warnings come from MLflow and Ibis, libraries the project uses, about th
 - **Airflow:** this project's DAG files, keeping other projects' files in the same bucket, then the DAGs and their runs.
 - **MLflow:** the registered model, the prompt, the evaluation dataset, and the runs, traces and files of both experiments. The experiments stay, empty, because MLflow does not let a deleted experiment's name be used again.
 - **Feast:** the project's entities and views.
-- **Iceberg:** the tables, the namespace and their files.
+- **Iceberg:** the tables, the namespace and their files, and the namespace `feast`, where Feast writes a training set's rows, when it is empty.
 
 ```bash
 python -m airq.stores.cleanup

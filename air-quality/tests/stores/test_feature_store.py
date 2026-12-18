@@ -1,11 +1,13 @@
 import re
 
+from feast.diff.property_diff import PropertyDiff
 from feast.diff.registry_diff import (
     FeastObjectDiff,
     FeastObjectType,
     RegistryDiff,
     TransitionType,
 )
+from feast.protos.feast.core.DataSource_pb2 import DataSource as DataSourceProto
 
 from airq.stores import feature_store
 
@@ -45,3 +47,32 @@ def test_plan_prints_the_project_first_then_each_kind_by_name(monkeypatch):
         "Created feature view weather_v1",
         "Unchanged: ",
     ]
+
+
+def _source_diff(existing_seconds: int, declared_table: str) -> FeastObjectDiff:
+    """Returns an update of `weather_v1` whose source was built at another time, with this table."""
+    sources = []
+    for seconds, table in (
+        (existing_seconds, "airq.daily_weather"),
+        (99, declared_table),
+    ):
+        source = DataSourceProto(name="daily_weather", type=DataSourceProto.BATCH_TRINO)
+        source.trino_options.table = table
+        source.meta.created_timestamp.seconds = seconds
+        sources.append(source)
+    return FeastObjectDiff(
+        "weather_v1",
+        FeastObjectType.FEATURE_VIEW,
+        None,
+        None,
+        [PropertyDiff("batch_source", sources[0], sources[1])],
+        TransitionType.UPDATE,
+    )
+
+
+def test_a_source_built_at_another_time_is_not_a_change():
+    """Verify that a new build time alone leaves the view unchanged, and a new table does not."""
+    assert feature_store._only_source_time_changed(
+        _source_diff(1, "airq.daily_weather")
+    )
+    assert not feature_store._only_source_time_changed(_source_diff(1, "airq.other"))

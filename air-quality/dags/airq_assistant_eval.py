@@ -3,7 +3,7 @@
 It runs when `airq_inference` announces new forecasts on the `airq_forecasts` asset, so every
 question date already has forecasts from the current champion. It evaluates the prompt version
 that `production` points at, on the model set by `AIRQ_MODEL`. The container reaches Ollama on
-the host through `LLM_BASE_URL`.
+the host through `LLM_BASE_URL`, or the hosted model that `set-model` stored (`airq.core.model_env`).
 """
 
 from datetime import timedelta
@@ -27,6 +27,9 @@ with DAG(
         It skips, rather than fails, before the prompt and the dataset exist, as when the ML side
         runs in Airflow from an empty stack.
         """
+        from airq.core import model_env
+
+        model_env.apply_in_airflow()
         from airq.app import evaluation, prompts, questions
 
         try:

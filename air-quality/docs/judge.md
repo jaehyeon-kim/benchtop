@@ -53,13 +53,14 @@ No label was changed: no disagreement showed an answer whose label broke the rul
 
 ## Test rates
 
-Version 6 ran once on the first test answers, and gave TPR 1.0 and TNR 1.0. A review then found that 12 of those 42 answers were near copies of train or dev answers, two of them the same sentence with another day and value, so the rates measured the prompt on sentence forms it was tuned on. The 16 answers of the 8 test groups with a near copy were rewritten in new sentence forms, each group keeping its pass answer, its fail answer and its split, and version 6 ran once on the rewritten test answers. The aligned judge (see Alignment) ran on the first test answers. Each row is one run, kept in `tests/judge_runs.jsonl`:
+Version 6 ran once on the first test answers, and gave TPR 1.0 and TNR 1.0. A review then found that 12 of those 42 answers were near copies of train or dev answers, two of them the same sentence with another day and value, so the rates measured the prompt on sentence forms it was tuned on. The 16 answers of the 8 test groups with a near copy were rewritten in new sentence forms, each group keeping its pass answer, its fail answer and its split, and version 6 ran once on the rewritten test answers. The aligned judge (see Alignment) ran once on each. Each row is one run, kept in `tests/judge_runs.jsonl`:
 
 | Test answers | Judge | TPR | TNR | Seconds a verdict | Memory (GB) | Run |
 |---|---|---|---|---|---|---|
 | first | version 6 | 1.0 | 1.0 | 3.23 | 5.0 | 6cb18d6c |
 | first | version 6, aligned | 1.0 | 0.952 | 3.0 | 5.0 | 781402b4 |
 | rewritten | version 6 | 1.0 | 1.0 | 3.0 | 5.0 | 81a9e8e6 |
+| rewritten | version 6, aligned | 1.0 | 0.952 | 2.85 | 5.0 | 0e1b886c |
 
 The judge's test rates are those of the rewritten answers, TPR 1.0 and TNR 1.0. Both are above the 0.80 a check needs before it may decide anything. The test answers come from the same construction as train and dev, so the rates measure agreement with these labels. When the assistant's answers take a shape the labels lack, add labelled answers of that shape and check again.
 
@@ -69,11 +70,11 @@ A judge that misses some passes and some fails gives a pass rate that is off by 
 
 ## Alignment
 
-MLflow's `align()` improves a judge from people's labels on its traces. `judge-check --align` takes the traces of the newest check on dev, logs each dev label on its trace as a person's feedback with the judge's name, runs `align()` once with MLflow's MemAlign on the judge model (thinking off) and the embedding model `AIRQ_EMBEDDING_MODEL` (by default `qwen3-embedding:0.6b`), and checks the aligned judge on test:
+MLflow's `align()` improves a judge from people's labels on its traces. `judge-check --align` takes the traces of the newest check on dev, logs each dev label on its trace as a person's feedback with the judge's name, runs `align()` once with MLflow's MemAlign, and checks the aligned judge on test. MemAlign writes the judge's guidelines with `AIRQ_ALIGN_MODEL` and finds similar examples with the embedding model `AIRQ_EMBEDDING_MODEL` (by default `qwen3-embedding:0.6b`). MemAlign turns thinking on in the model that writes the guidelines, so a local judge gets the assistant's model, `qwen3:4b-instruct`, which does not think, and a hosted judge writes its own. Without a check on dev, the command runs one first:
 
 ```bash
 ollama pull qwen3-embedding:0.6b
 python -m airq.app.evaluation judge-check --split test --align
 ```
 
-One run of `align()` on the 42 dev labels gave an aligned judge with a TPR of 1.0 and a TNR of 0.952 on the first test answers. It passed one fail answer, "For that day the forecast PM2.5 is 15.7", taking the day from the question. Its rates are lower than the judge's own 1.0 and 1.0 on the same answers, so the aligned judge is not kept, and the evaluation uses the judge built by `judge`.
+Each run of `align()` on the 42 dev labels gave an aligned judge with a TPR of 1.0 and a TNR of 0.952, and each passed one fail answer by taking the day from the question. On the first test answers, with the judge model writing the guidelines, it passed "For that day the forecast PM2.5 is 15.7". On the rewritten test answers, with `qwen3:4b-instruct` writing them, it passed "The forecast is 12.5 micrograms per cubic metre of PM2.5, about the same as usual"; that run took 258 seconds with its check on dev. Both rates are lower than the judge's own 1.0 and 1.0 on the same answers, so the aligned judge is not kept, and the evaluation uses the judge built by `judge`.

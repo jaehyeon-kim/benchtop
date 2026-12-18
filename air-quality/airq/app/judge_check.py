@@ -12,6 +12,7 @@ improved, and `test` gives the judge's rates. A check is an MLflow run in the ex
 """
 
 import json
+import os
 import time
 from dataclasses import asdict, dataclass
 
@@ -441,41 +442,39 @@ def align(
 
     It takes the traces of the newest check on dev, or checks the judge on dev when there is
     none, then logs each dev label on its trace as a person's feedback and runs `align()` once.
+    MemAlign writes the guidelines with `config.ALIGN_MODEL`, which LiteLLM reaches at
+    `OLLAMA_API_BASE` when it is local.
 
     Args:
-        model: The judge's MLflow model name.
+        model: The judge's model name, as `AIRQ_JUDGE_MODEL` gives it.
         embedding_model: The embedding model that MemAlign uses to find similar labelled answers.
 
     Returns:
         The aligned judge.
     """
-    import dspy
     import litellm
     from mlflow.genai.judges.optimizers import MemAlignOptimizer
-    from mlflow.genai.judges.optimizers.memalign import utils
-    from mlflow.metrics.genai.model_utils import convert_mlflow_uri_to_litellm
 
-    # MemAlign builds its guideline writer from the model name alone, with thinking on, which
-    # spends the reply on thinking. This builds the same model with thinking off.
-    def construct_lm_without_thinking(uri):
-        return dspy.LM(
-            model=convert_mlflow_uri_to_litellm(uri), reasoning_effort="none"
-        )
-
-    utils.construct_dspy_lm = construct_lm_without_thinking
-    # MemAlign packs examples up to the model's input limit, which it reads from LiteLLM. LiteLLM
-    # does not know Ollama models and assumes 128000 tokens, so the prompt would overflow the
-    # server's context of 8192 tokens. Registering the real limit makes MemAlign batch them.
-    litellm.register_model(
-        {
-            model.replace(":/", "/"): {
-                "max_input_tokens": 8192,
-                "mode": "chat",
-                "litellm_provider": "ollama",
+    if ollama.is_ollama(config.ALIGN_MODEL) or ollama.is_ollama(embedding_model):
+        os.environ.setdefault("OLLAMA_API_BASE", config.OLLAMA_URL.removesuffix("/v1"))
+    if ollama.is_ollama(config.ALIGN_MODEL):
+        # MemAlign packs examples up to the model's input limit, which it reads from LiteLLM.
+        # LiteLLM does not know Ollama models and assumes 128000 tokens, so the prompt would
+        # overflow the server's context of 8192 tokens. Registering the real limit makes MemAlign
+        # batch them.
+        litellm.register_model(
+            {
+                f"ollama/{ollama.model_name(config.ALIGN_MODEL)}": {
+                    "max_input_tokens": 8192,
+                    "mode": "chat",
+                    "litellm_provider": "ollama",
+                }
             }
-        }
-    )
+        )
     dev_run = _newest_check(model, "dev") or check("dev", model).run_id
     traces = label_traces(dev_run)
-    optimizer = MemAlignOptimizer(reflection_lm=model, embedding_model=embedding_model)
+    optimizer = MemAlignOptimizer(
+        reflection_lm=judge_module.mlflow_name(config.ALIGN_MODEL),
+        embedding_model=judge_module.mlflow_name(embedding_model),
+    )
     return judge_module.judge(model).align(traces, optimizer=optimizer)

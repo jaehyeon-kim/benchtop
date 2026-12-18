@@ -29,8 +29,8 @@ WAREHOUSE_BUCKET = "warehouse"
 MLFLOW_BUCKET = "mlflow"
 S3_REGION = "us-east-1"
 
-# PyIceberg reads the catalog named `odctl` from these variables, and so do Feast's IcebergSource
-# and desflow's Iceberg sink. Airflow's container already sets them.
+# PyIceberg reads the catalog named `odctl` from these variables, and so does desflow's Iceberg
+# sink. Airflow's container already sets them.
 for _name, _value in {
     "TYPE": "rest",
     "URI": "http://127.0.0.1:8181",
@@ -43,6 +43,16 @@ for _name, _value in {
 }.items():
     os.environ.setdefault(f"PYICEBERG_CATALOG__ODCTL__{_name}", _value)
 CATALOG_NAME = "odctl"
+
+# Feast's offline store runs its point-in-time join in odctl's Trino, as your machine and as
+# Airflow's container reach it. Feast writes the times of a training set's rows in UTC without a
+# zone, and Trino reads them in the client's time zone, which the Trino client takes from TZ. So
+# every process that imports this module sets TZ to UTC.
+TRINO_HOST = os.getenv(
+    "AIRQ_TRINO_HOST", "trino" if "AIRFLOW_HOME" in os.environ else "127.0.0.1"
+)
+TRINO_PORT = 8080
+os.environ["TZ"] = "UTC"
 
 # Keep MLflow's hint about a skill and its download progress bars out of every command's output.
 os.environ.setdefault("MLFLOW_DISABLE_AGENT_HINT", "1")
@@ -60,16 +70,25 @@ ASSISTANT_EXPERIMENT = "airq-assistant"
 # Ollama, or a hosted one such as `anthropic:<model>`.
 OLLAMA_PREFIX = "ollama:"
 ASSISTANT_MODEL = os.getenv("AIRQ_MODEL", "ollama:qwen3:4b-instruct")
-# The judge of the evaluation, an MLflow model name. It holds about 5 GB, so it fits in memory
-# beside the assistant.
-JUDGE_MODEL = os.getenv("AIRQ_JUDGE_MODEL", "ollama:/qwen3.5:9b-q4_K_M")
+# The judge of the evaluation, named as AIRQ_MODEL is; `judge.mlflow_name` turns it into MLflow's
+# form. It holds about 5 GB, so it fits in memory beside the assistant.
+JUDGE_MODEL = os.getenv("AIRQ_JUDGE_MODEL", "ollama:qwen3.5:9b-q4_K_M")
+# The model that writes the aligned judge's guidelines. A local judge thinks before it answers, and
+# MemAlign builds this model with thinking on, so a local judge gets the assistant's model, which
+# does not think; a hosted judge writes its own.
+ALIGN_MODEL = os.getenv(
+    "AIRQ_ALIGN_MODEL",
+    "ollama:qwen3:4b-instruct"
+    if JUDGE_MODEL.startswith(OLLAMA_PREFIX)
+    else JUDGE_MODEL,
+)
 # The name of the judge's scorer in an evaluation, and the experiment that keeps each check of the
 # judge against the labelled answers, with the splits of those answers.
 JUDGE_NAME = "names_day_and_value"
 JUDGE_EXPERIMENT = "airq-judge"
 SPLITS = ("train", "dev", "test")
 # The embedding model that MLflow's align() uses to find similar labelled answers.
-EMBEDDING_MODEL = os.getenv("AIRQ_EMBEDDING_MODEL", "ollama:/qwen3-embedding:0.6b")
+EMBEDDING_MODEL = os.getenv("AIRQ_EMBEDDING_MODEL", "ollama:qwen3-embedding:0.6b")
 # Ollama as the process reaches it. Airflow's container gets the host's address in LLM_BASE_URL.
 OLLAMA_URL = os.getenv("LLM_BASE_URL", "http://127.0.0.1:11434/v1")
 # Evaluation on one local model server: two questions at a time, and longer limits than MLflow's

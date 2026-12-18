@@ -1,8 +1,14 @@
-"""Airflow's REST API as your machine reaches it: a login token, and posting an asset event."""
+"""Airflow's REST API as your machine reaches it: a login token, posting an asset event, and the model settings.
+
+python -m airq.stores.airflow set-model    # store this shell's hosted model and key for the DAGs
+"""
+
+import argparse
+import json
 
 import requests
 
-from airq.core import config
+from airq.core import config, model_env
 
 
 def token() -> str:
@@ -80,3 +86,50 @@ def update_asset(name: str, reason: str) -> bool:
     )
     reply.raise_for_status()
     return True
+
+
+def set_model() -> list[str]:
+    """Stores this shell's model settings and provider keys in Airflow, and returns their names.
+
+    It replaces what an earlier run stored, so a shell with none set goes back to the local models.
+
+    Returns:
+        The names of the settings stored, sorted.
+
+    Raises:
+        requests.HTTPError: When Airflow answers with an error status.
+    """
+    names = model_env.from_shell()
+    body = {"key": model_env.VARIABLE, "value": json.dumps(names)}
+    url = f"{config.AIRFLOW_URL}/api/v2/variables"
+    reply = requests.patch(
+        f"{url}/{model_env.VARIABLE}",
+        json=body,
+        headers=headers(),
+        timeout=config.AIRFLOW_TIMEOUT,
+    )
+    if reply.status_code == 404:
+        reply = requests.post(
+            url, json=body, headers=headers(), timeout=config.AIRFLOW_TIMEOUT
+        )
+    reply.raise_for_status()
+    return sorted(names)
+
+
+def main() -> None:
+    """Parses the command line and stores the model settings."""
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("command", choices=["set-model"])
+    parser.parse_args()
+    names = set_model()
+    print(
+        f"stored {', '.join(names)} for the DAGs"
+        if names
+        else "stored no model settings: the DAGs use the local Ollama models"
+    )
+
+
+if __name__ == "__main__":
+    main()

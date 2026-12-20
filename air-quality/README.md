@@ -51,7 +51,7 @@ A model learns from history, so the first job is two years of it. The feature pi
 python -m airq.feature.load --reset --n-days 730 --lag 2 --seed 42
 ```
 
-`--reset` creates the tables, and `--seed` fixes the simulation. The data ends on 8 December 2026, and `--lag 2` stops it 2 days earlier, which leaves two days to load later.
+`--reset` creates the tables, and `--seed` fixes the simulation. It also chooses the end date, the last day of data: the most recent Tuesday before today. It stores the end date with the data, and every later step reads it back. `--lag 2` stops the load 2 days before the end date, which leaves two days to load later. Every value and figure below is the same on whatever day you run it, because each day's values depend on its distance from the end date. Only the calendar dates differ.
 
 It prints the rows written to each table:
 
@@ -74,7 +74,7 @@ docker exec -it trino trino --catalog iceberg --schema airq
 <details>
 <summary>Example queries on the loaded tables</summary>
 
-The span of the load. The last hour is 23:00 on 6 December 2026, two days before the end:
+The span of the load. The last hour is 23:00 two days before the end date:
 
 ```sql
 SELECT count(*) AS hours, min(ts) AS first_hour, max(ts) AS last_hour
@@ -202,7 +202,7 @@ Version 1 is off by about 3 µg/m³, as in its test. Only forecasts for days tha
 Each day, the feature pipeline adds the day before, and inference forecasts from it. Do that for the two days that `--lag` left out. Without `--reset`, the load continues the same simulation and replaces any day it loads again:
 
 ```bash
-python -m airq.feature.load --until 2026-12-07
+python -m airq.feature.load --lag 1
 python -m airq.inference.infer
 python -m airq.feature.load
 python -m airq.inference.infer
@@ -217,7 +217,7 @@ Each load prints one day's rows, and each forecast seven days:
 7 predictions for 1 as-of date(s), model versions [1]
 ```
 
-The second load stops at the last day of data, 8 December, and the forecasts now run to 15 December.
+The first load stops a day before the end date, and the second at the end date, the last day of data. The forecasts now run to 7 days after it.
 
 ### Add a weekend feature and train version 2
 
@@ -344,7 +344,7 @@ python -m airq.app.assistant 'Which model has been more accurate over the last 3
 
 ```text
 prompt version 1 registered, production points at it
-Tomorrow, Thursday 2026-12-10, the forecast PM2.5 is 13.0 micrograms per cubic metre.
+Tomorrow, Thursday 2026-12-17, the forecast PM2.5 is 13.0 micrograms per cubic metre.
 Yesterday, PM2.5 was 17.7 micrograms per cubic metre.
 Saturday will have slightly worse air than Sunday, with a PM2.5 level of 14.6 micrograms per cubic metre compared to Sunday's 14.0 micrograms per cubic metre.
 The champion model (version 2) has been more accurate over the last 30 days, with a mean absolute error of 1.49 micrograms per cubic metre, compared to the challenger model (version 1) with an error of 2.88 micrograms per cubic metre.
@@ -380,7 +380,7 @@ python -m airq.app.evaluation run --prompt 1
 ```text
 dataset airq-assistant-questions: 56 records
 run c06a163f4a174e44b5393659e63ed59e
-{'tool_called': 0.911, 'value_correct': 0.893, 'names_day_and_value': 1.0, 'questions': 56, 'latency_seconds': 2.71, 'tokens': 1742}
+{'tool_called': 0.911, 'value_correct': 0.893, 'names_day_and_value': 1.0, 'questions': 56, 'latency_seconds': 2.67, 'tokens': 1743}
 names_day_and_value is not corrected: the judge has no check on test yet, see judge-check
 ```
 
@@ -465,7 +465,7 @@ python -m airq.app.feedback merge
 ```
 
 ```text
-Thursday 2026-12-10 has the cleanest air with a PM2.5 level of 13.0 micrograms per cubic metre.
+Thursday 2026-12-17 has the cleanest air with a PM2.5 level of 13.0 micrograms per cubic metre.
 sent a thumbs down on tr-96f7c356cb6e4e179270a23abcfb1fdc
 merged 1 rejected question into airq-assistant-questions
 ```
@@ -495,7 +495,7 @@ DAGs listed, with no import errors: airq_assistant_eval, airq_features, airq_inf
 Unpaused: airq_features, airq_training, airq_inference, airq_assistant_eval
 ```
 
-Nothing runs yet. `airq_features` first runs at the next 00:00 UTC and loads the day before it, but never a day after 8 December, the last day of data. The step below starts the other DAGs. Run `python -m airq.stores.deploy_dags` again after you change a file in `dags` or `airq`.
+Nothing runs yet. `airq_features` first runs at the next 00:00 UTC and loads the day before it, but never a day after the end date, the last day of data. The step below starts the other DAGs. Run `python -m airq.stores.deploy_dags` again after you change a file in `dags` or `airq`.
 
 `airq_assistant_eval` uses the local Ollama models. odctl passes Airflow only the address of the model server on your machine, so for a cloud model run `python -m airq.stores.airflow set-model` from a shell where `AIRQ_MODEL`, `AIRQ_JUDGE_MODEL` and the provider's key are set. It stores them in the Airflow Variable `airq_model_secret`, whose value Airflow hides, and the DAG reads it before it calls a model. Airflow's image has Pydantic AI with only its OpenAI extra, so another provider's extra is added when the container starts: `_AIRFLOW_PIP_DEPS='pydantic-ai-slim[anthropic]==2.79.0' odctl recreate airflow`. Run `set-model` again from a shell with neither model set to go back to the local models.
 
@@ -616,7 +616,7 @@ python -m pytest tests
 ```
 
 ```text
-94 passed, 2 warnings
+96 passed, 2 warnings
 ```
 
 The two warnings come from MLflow and Ibis, libraries the project uses, about their own deprecated calls. The tests check, for example, that the simulation gives the same values for the same seed and day, that a forecast fails instead of predicting from missing values, that two versions are scored on the same forecasts, that the scorers pass and fail the answers they should, and that the judge check keeps every disagreement and corrects the pass rate, with a scripted judge in place of the model.

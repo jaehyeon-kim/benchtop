@@ -1,8 +1,9 @@
 """The simulated world: weather, forecasts and PM2.5 as pure functions of a seed and a day.
 
-Every value depends only on the seed and the day it is for, never on when the run started or how
-many days it covers. A run that starts later therefore regenerates exactly the values an earlier
-run wrote, which is what lets the daily run upsert on each table's keys.
+Every value depends only on the seed and the day's place in the run, its distance from the run's
+end date, never on when the run started or how many days it covers. A later load therefore
+regenerates exactly the values an earlier load wrote, which is what lets the daily run upsert on
+each table's keys, and two runs with end dates a week apart write the same values.
 
 Value ranges follow Sydney's history. The history set them once and is not read again.
 """
@@ -43,6 +44,18 @@ class _Hours:
         return int((self.precipitation > _WET_MM).sum())
 
 
+# The values are drawn on a fixed calendar, on which every run ends on this day. A run's day maps to
+# the day as far from this one as it is from the run's end, so the draws and the season depend only
+# on that distance. The weekday effect reads the run's own calendar, so an end date on another
+# weekday than this Tuesday changes the values but keeps them in line with the weekend flag.
+_DRAW_END = date(2026, 12, 8)
+
+
+def _draw_day(day: date, end: date) -> date:
+    """Returns the day on the fixed calendar that is as far from `_DRAW_END` as `day` is from `end`."""
+    return _DRAW_END + (day - end)
+
+
 def is_weekend(day: date) -> bool:
     """Returns whether the day is a Saturday or a Sunday.
 
@@ -56,18 +69,20 @@ def is_weekend(day: date) -> bool:
 
 
 @lru_cache(maxsize=4096)
-def true_weather(seed: int, day: date) -> _Hours:
+def true_weather(seed: int, day: date, end: date) -> _Hours:
     """Returns the weather that happened on a day, the same for every call with the same seed.
 
     Args:
         seed: The seed of the world.
         day: The day.
+        end: The run's end date.
 
     Returns:
         The 24 hours of temperature, wind and rain.
     """
-    rng = np.random.default_rng([seed, day.toordinal(), 1])
-    season = 5 * math.cos(2 * math.pi * (day.timetuple().tm_yday - 15) / 365.25)
+    drawn = _draw_day(day, end)
+    rng = np.random.default_rng([seed, drawn.toordinal(), 1])
+    season = 5 * math.cos(2 * math.pi * (drawn.timetuple().tm_yday - 15) / 365.25)
     mean_temperature = 18 + season + rng.normal(0, 2.0)
     mean_wind = 4.5 * math.exp(rng.normal(0, 0.4))
     rainy = rng.random() < 0.25
@@ -89,7 +104,7 @@ def true_weather(seed: int, day: date) -> _Hours:
 
 
 @lru_cache(maxsize=4096)
-def forecast_weather(seed: int, day: date, lead_days: int) -> _Hours:
+def forecast_weather(seed: int, day: date, end: date, lead_days: int) -> _Hours:
     """Returns the forecast for a day issued `lead_days` days before it.
 
     A forecast is the true weather plus an error whose size grows with the lead.
@@ -97,13 +112,14 @@ def forecast_weather(seed: int, day: date, lead_days: int) -> _Hours:
     Args:
         seed: The seed of the world.
         day: The day the forecast is for.
+        end: The run's end date.
         lead_days: How many days before `day` the forecast was issued.
 
     Returns:
         The forecast of the 24 hours.
     """
-    truth = true_weather(seed, day)
-    rng = np.random.default_rng([seed, day.toordinal(), lead_days, 3])
+    truth = true_weather(seed, day, end)
+    rng = np.random.default_rng([seed, _draw_day(day, end).toordinal(), lead_days, 3])
     temperature = (
         truth.temperature
         + rng.normal(0, 0.4 + 0.5 * lead_days)
@@ -127,7 +143,7 @@ def forecast_weather(seed: int, day: date, lead_days: int) -> _Hours:
 
 
 @lru_cache(maxsize=4096)
-def pm25_hours(seed: int, day: date) -> np.ndarray:
+def pm25_hours(seed: int, day: date, end: date) -> np.ndarray:
     """Returns the 24 hourly PM2.5 readings of a day in micrograms per cubic metre.
 
     PM2.5 falls with wind and rain, rises a little with warmth and in the evening, and is higher
@@ -136,12 +152,13 @@ def pm25_hours(seed: int, day: date) -> np.ndarray:
     Args:
         seed: The seed of the world.
         day: The day.
+        end: The run's end date.
 
     Returns:
         An array of 24 readings, none below 1.
     """
-    weather = true_weather(seed, day)
-    rng = np.random.default_rng([seed, day.toordinal(), 2])
+    weather = true_weather(seed, day, end)
+    rng = np.random.default_rng([seed, _draw_day(day, end).toordinal(), 2])
     day_noise = rng.normal(0, _DAY_NOISE)
     hour_noise = rng.normal(0, _HOUR_NOISE, 24)
     weekday = -_WEEKDAY_EFFECT if is_weekend(day) else _WEEKDAY_EFFECT
@@ -158,17 +175,18 @@ def pm25_hours(seed: int, day: date) -> np.ndarray:
     return np.round(np.maximum(level + day_noise + hour_noise, 1.0), 2)
 
 
-def daily_pm25(seed: int, day: date) -> float:
+def daily_pm25(seed: int, day: date, end: date) -> float:
     """Returns the mean PM2.5 of a day, from its 24 hourly readings.
 
     Args:
         seed: The seed of the world.
         day: The day.
+        end: The run's end date.
 
     Returns:
         The mean in micrograms per cubic metre, rounded to two decimals.
     """
-    return round(float(pm25_hours(seed, day).mean()), 2)
+    return round(float(pm25_hours(seed, day, end).mean()), 2)
 
 
 def noise_floor_mae() -> float:

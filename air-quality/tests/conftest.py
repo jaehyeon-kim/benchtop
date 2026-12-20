@@ -13,6 +13,7 @@ from airq.feature import simulation
 
 SEED = 42
 FIRST_DAY = date(2026, 1, 1)
+END = date(2026, 12, 8)  # the end date the frame is keyed on, a Tuesday
 WEATHER_COLUMNS = ("temperature_2m_mean", "wind_speed_10m_mean", "wet_hours")
 
 
@@ -27,7 +28,7 @@ def world_frame() -> pd.DataFrame:
     quality = {}
     for offset in range(200):
         day = FIRST_DAY + timedelta(days=offset)
-        for item in simulation.day_rows(SEED, day, FIRST_DAY):
+        for item in simulation.day_rows(SEED, END, day, FIRST_DAY):
             if item.table == "daily_weather" and item.row["lead_days"] == 1:
                 weather[item.row["day"]] = item.row
             if item.table == "daily_air_quality":

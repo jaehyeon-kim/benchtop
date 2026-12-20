@@ -1,7 +1,7 @@
 """The four Iceberg tables of the `airq` namespace: their schemas, keys, properties and reads."""
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from typing import NamedTuple
 
 import pandas as pd
@@ -14,6 +14,7 @@ from airq.core import config
 
 _SEED_PROPERTY = "airq.seed"
 _FIRST_HOUR_PROPERTY = "airq.first_hour"
+_END_DATE_PROPERTY = "airq.end_date"
 _TS = pa.timestamp("us")
 
 
@@ -32,10 +33,11 @@ class _TableSpec:
 
 
 class _StoredSettings(NamedTuple):
-    """The seed and the first hour that the last reset stored on the tables."""
+    """The seed, the first hour and the end date that the last reset stored on the tables."""
 
     seed: int
     first_hour: datetime
+    end_date: date
 
 
 def _schema(*fields: tuple[str, pa.DataType]) -> pa.Schema:
@@ -143,14 +145,17 @@ def load(name: str, catalog: Catalog | None = None) -> Table:
     return (catalog or get_catalog()).load_table(TABLES[name].identifier)
 
 
-def reset(seed: int, first_hour: datetime, catalog: Catalog | None = None) -> None:
-    """Drops and creates the four tables, storing the seed and the first hour on each.
+def reset(
+    seed: int, first_hour: datetime, end_date: date, catalog: Catalog | None = None
+) -> None:
+    """Drops and creates the four tables, storing the seed, the first hour and the end date on each.
 
     The predictions of the old data are dropped too, because they describe days that no longer exist.
 
     Args:
         seed: The seed of the world, stored on each table.
         first_hour: The first hour of the history, stored on each table.
+        end_date: The run's last day of data, stored on each table.
         catalog: The catalog, `get_catalog()` by default.
     """
     catalog = catalog or get_catalog()
@@ -158,6 +163,7 @@ def reset(seed: int, first_hour: datetime, catalog: Catalog | None = None) -> No
     properties = {
         _SEED_PROPERTY: str(seed),
         _FIRST_HOUR_PROPERTY: first_hour.isoformat(),
+        _END_DATE_PROPERTY: end_date.isoformat(),
     }
     if catalog.table_exists(TABLES["predictions"].identifier):
         catalog.drop_table(TABLES["predictions"].identifier)
@@ -185,13 +191,13 @@ def ensure(name: str, catalog: Catalog | None = None) -> Table:
 
 
 def stored_settings(catalog: Catalog | None = None) -> _StoredSettings:
-    """Reads back the seed and the first hour that the last reset stored.
+    """Reads back the seed, the first hour and the end date that the last reset stored.
 
     Args:
         catalog: The catalog, `get_catalog()` by default.
 
     Returns:
-        The seed and the first hour.
+        The seed, the first hour and the end date.
 
     Raises:
         LookupError: When the tables do not exist or carry no settings, so `--reset` is needed.
@@ -200,9 +206,14 @@ def stored_settings(catalog: Catalog | None = None) -> _StoredSettings:
     if not catalog.table_exists(TABLES["observations"].identifier):
         raise LookupError("The tables do not exist: run the load once with --reset")
     properties = load("observations", catalog).properties
+    if _END_DATE_PROPERTY not in properties:
+        raise LookupError(
+            "The tables carry no end date, because an older build wrote them: run the load once with --reset"
+        )
     return _StoredSettings(
         int(properties[_SEED_PROPERTY]),
         datetime.fromisoformat(properties[_FIRST_HOUR_PROPERTY]),
+        date.fromisoformat(properties[_END_DATE_PROPERTY]),
     )
 
 

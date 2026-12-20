@@ -114,7 +114,7 @@ def trino_offline_store() -> dict:
         "host": config.TRINO_HOST,
         "port": config.TRINO_PORT,
         "catalog": "iceberg",
-        "user": "user",
+        "user": config.TRINO_USER,
         "connector": {"type": "iceberg", "file_format": "parquet"},
     }
 

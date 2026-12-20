@@ -3,7 +3,7 @@
 Each simulated hour writes the hour's measured weather and PM2.5. When a day ends, the simulation
 writes that day's rows: the forecast issued on that day for each of the next seven days, in hours
 and as daily features, and the day's mean PM2.5. The values come from `airq.core.world`, so they
-depend only on the seed and the day.
+depend only on the seed and the day's place in the run.
 """
 
 from collections import Counter
@@ -49,35 +49,36 @@ def sink() -> IcebergStorageEgress:
     )
 
 
-def hour_rows(seed: int, day: date, hour: int) -> list[_TableRow]:
+def hour_rows(seed: int, end: date, day: date, hour: int) -> list[_TableRow]:
     """Returns the validated row that the measured hour writes, with the table it goes to.
 
     Args:
         seed: The seed of the world.
+        end: The run's end date.
         day: The day.
         hour: The hour of the day, from 0 to 23.
 
     Returns:
         One row for `observations`.
     """
-    weather = world.true_weather(seed, day)
+    weather = world.true_weather(seed, day, end)
     row = Observation(
         station_id=config.STATION_ID,
         ts=midnight(day) + timedelta(hours=hour),
         temperature_2m=float(weather.temperature[hour]),
         wind_speed_10m=float(weather.wind[hour]),
         precipitation=float(weather.precipitation[hour]),
-        pm2_5=float(world.pm25_hours(seed, day)[hour]),
+        pm2_5=float(world.pm25_hours(seed, day, end)[hour]),
     )
     return [_TableRow("observations", row.model_dump(mode="json"))]
 
 
-def _forecast_rows(seed: int, issued_on: date) -> list[_TableRow]:
+def _forecast_rows(seed: int, end: date, issued_on: date) -> list[_TableRow]:
     """Returns the rows of the forecast issued on a day: 24 hours and one daily row for each lead."""
     rows: list[_TableRow] = []
     for lead in config.FORECAST_LEADS:
         target = issued_on + timedelta(days=lead)
-        forecast = world.forecast_weather(seed, target, lead)
+        forecast = world.forecast_weather(seed, target, end, lead)
         for hour in world.HOURS:
             hourly = WeatherForecast(
                 station_id=config.STATION_ID,
@@ -100,27 +101,28 @@ def _forecast_rows(seed: int, issued_on: date) -> list[_TableRow]:
     return rows
 
 
-def day_rows(seed: int, day: date, first_day: date) -> list[_TableRow]:
+def day_rows(seed: int, end: date, day: date, first_day: date) -> list[_TableRow]:
     """Returns the rows written when a day ends.
 
     The first day of the history has no day before it, so it gets no `daily_air_quality` row.
 
     Args:
         seed: The seed of the world.
+        end: The run's end date.
         day: The day that ends.
         first_day: The first day of the history in the tables.
 
     Returns:
         The forecast rows issued on the day and, after the first day, the day's air quality row.
     """
-    rows = _forecast_rows(seed, day)
+    rows = _forecast_rows(seed, end, day)
     if day > first_day:
         quality = DailyAirQuality(
             station_id=config.STATION_ID,
             day=midnight(day),
-            pm2_5=world.daily_pm25(seed, day),
+            pm2_5=world.daily_pm25(seed, day, end),
             is_weekend=int(world.is_weekend(day)),
-            pm2_5_lag1=world.daily_pm25(seed, day - timedelta(days=1)),
+            pm2_5_lag1=world.daily_pm25(seed, day - timedelta(days=1), end),
         )
         rows.append(_TableRow("daily_air_quality", quality.model_dump(mode="json")))
     return rows
@@ -147,7 +149,11 @@ class _Publisher:
 
 
 def _station(
-    seed: int, first_day: date, run_days: list[date], written: Counter[str] | None
+    seed: int,
+    end: date,
+    first_day: date,
+    run_days: list[date],
+    written: Counter[str] | None,
 ) -> Callable[[SimulationContext], Generator]:
     """Returns the process of the station: each hour's row, then each day's rows."""
 
@@ -156,14 +162,15 @@ def _station(
         for day in run_days:
             for hour in range(24):
                 yield context.env.timeout(_HOUR)
-                publisher.publish(hour_rows(seed, day, hour))
-            publisher.publish(day_rows(seed, day, first_day))
+                publisher.publish(hour_rows(seed, end, day, hour))
+            publisher.publish(day_rows(seed, end, day, first_day))
 
     return station
 
 
 def build(
     seed: int,
+    end: date,
     first_day: date,
     run_days: list[date],
     egress: IcebergStorageEgress,
@@ -173,6 +180,7 @@ def build(
 
     Args:
         seed: The seed of the world and of the run.
+        end: The run's end date, which the world's values are keyed on.
         first_day: The first day of the history in the tables, which has no `daily_air_quality` row.
         run_days: The consecutive days to simulate.
         egress: Where the rows go.
@@ -187,7 +195,7 @@ def build(
         random_seed=seed,
         logical_start_time=midnight(run_days[0]),
     ).add_egress(egress, batch_size=_BATCH_SIZE)
-    app.add_process(_station(seed, first_day, run_days, written))
+    app.add_process(_station(seed, end, first_day, run_days, written))
     return app
 
 

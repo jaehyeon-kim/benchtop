@@ -7,14 +7,29 @@ from pydantic import ValidationError
 from airq.core import models, world
 
 DAY = date(2026, 3, 4)
+END = date(2026, 12, 8)  # a Tuesday
 
 
 def test_a_day_is_a_function_of_the_seed_and_the_day():
-    assert world.daily_pm25(1, DAY) == world.daily_pm25(1, DAY)
-    assert world.daily_pm25(1, DAY) != world.daily_pm25(2, DAY)
+    assert world.daily_pm25(1, DAY, END) == world.daily_pm25(1, DAY, END)
+    assert world.daily_pm25(1, DAY, END) != world.daily_pm25(2, DAY, END)
     assert np.array_equal(
-        world.true_weather(1, DAY).temperature, world.true_weather(1, DAY).temperature
+        world.true_weather(1, DAY, END).temperature,
+        world.true_weather(1, DAY, END).temperature,
     )
+
+
+def test_runs_whose_end_dates_are_a_week_apart_have_the_same_values():
+    later = END + timedelta(days=7)
+    for offset in (0, 1, 6, 100, 729):
+        day = END - timedelta(days=offset)
+        moved = later - timedelta(days=offset)
+        assert world.daily_pm25(1, day, END) == world.daily_pm25(1, moved, later)
+        assert np.array_equal(
+            world.forecast_weather(1, day, END, 3).wind,
+            world.forecast_weather(1, moved, later, 3).wind,
+        )
+        assert world.is_weekend(day) == world.is_weekend(moved)
 
 
 def test_forecast_error_grows_with_the_lead():
@@ -24,8 +39,8 @@ def test_forecast_error_grows_with_the_lead():
         return np.mean(
             [
                 np.abs(
-                    world.forecast_weather(1, day, lead).temperature
-                    - world.true_weather(1, day).temperature
+                    world.forecast_weather(1, day, END, lead).temperature
+                    - world.true_weather(1, day, END).temperature
                 ).mean()
                 for day in days
             ]
@@ -36,8 +51,8 @@ def test_forecast_error_grows_with_the_lead():
 
 
 def test_weekends_are_cleaner():
-    weekdays = [world.daily_pm25(1, date(2026, 3, d)) for d in range(2, 7)]
-    weekend = [world.daily_pm25(1, date(2026, 3, d)) for d in (7, 8)]
+    weekdays = [world.daily_pm25(1, date(2026, 3, d), END) for d in range(2, 7)]
+    weekend = [world.daily_pm25(1, date(2026, 3, d), END) for d in (7, 8)]
     assert np.mean(weekend) < np.mean(weekdays)
 
 

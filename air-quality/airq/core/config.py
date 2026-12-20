@@ -14,9 +14,10 @@ STATION_ID = "syd-01"
 NAMESPACE = "airq"
 FEAST_PROJECT = "airq"
 
-# The last day of data by default. A fixed date makes the data, and every figure computed from it,
-# the same on every run. Set AIRQ_END_DATE=yesterday to follow the clock.
-END_DATE = os.getenv("AIRQ_END_DATE", "2026-12-08")
+# The last day of the data that `load --reset` chooses and stores: YYYY-MM-DD, `yesterday` to follow
+# the clock, or empty for the most recent Tuesday before today. A Tuesday keeps the weekdays of the
+# run, so the data, and every figure computed from it, are the same on any day.
+END_DATE = os.getenv("AIRQ_END_DATE", "")
 
 # The seed of the first backfill. Later runs read it back from the tables.
 DEFAULT_SEED = 42
@@ -29,15 +30,20 @@ WAREHOUSE_BUCKET = "warehouse"
 MLFLOW_BUCKET = "mlflow"
 S3_REGION = "us-east-1"
 
+# odctl's S3 storage as your machine reaches it: the DAG upload and the catalog's defaults below.
+S3_ENDPOINT = os.getenv("AIRQ_S3_ENDPOINT", "http://127.0.0.1:8333")
+S3_ACCESS_KEY = os.getenv("AIRQ_S3_ACCESS_KEY", "user")
+S3_SECRET_KEY = os.getenv("AIRQ_S3_SECRET_KEY", "password")
+
 # PyIceberg reads the catalog named `odctl` from these variables, and so does desflow's Iceberg
 # sink. Airflow's container already sets them.
 for _name, _value in {
     "TYPE": "rest",
     "URI": "http://127.0.0.1:8181",
     "WAREHOUSE": f"s3://{WAREHOUSE_BUCKET}/",
-    "S3__ENDPOINT": "http://127.0.0.1:8333",
-    "S3__ACCESS_KEY_ID": "user",
-    "S3__SECRET_ACCESS_KEY": "password",
+    "S3__ENDPOINT": S3_ENDPOINT,
+    "S3__ACCESS_KEY_ID": S3_ACCESS_KEY,
+    "S3__SECRET_ACCESS_KEY": S3_SECRET_KEY,
     "S3__PATH_STYLE_ACCESS": "true",
     "S3__REGION": S3_REGION,
 }.items():
@@ -51,7 +57,8 @@ CATALOG_NAME = "odctl"
 TRINO_HOST = os.getenv(
     "AIRQ_TRINO_HOST", "trino" if "AIRFLOW_HOME" in os.environ else "127.0.0.1"
 )
-TRINO_PORT = 8080
+TRINO_PORT = int(os.getenv("AIRQ_TRINO_PORT", "8080"))
+TRINO_USER = os.getenv("AIRQ_TRINO_USER", "user")
 os.environ["TZ"] = "UTC"
 
 # Keep MLflow's hint about a skill and its download progress bars out of every command's output.
@@ -125,14 +132,11 @@ DAG_IDS = ["airq_features", "airq_training", "airq_inference", "airq_assistant_e
 
 # Airflow's API as your machine reaches it. A task inside the container never calls it.
 AIRFLOW_URL = os.getenv("AIRQ_AIRFLOW_URL", "http://127.0.0.1:8085")
-AIRFLOW_USER = "user"
-AIRFLOW_PASSWORD = "password"
+AIRFLOW_USER = os.getenv("AIRQ_AIRFLOW_USER", "user")
+AIRFLOW_PASSWORD = os.getenv("AIRQ_AIRFLOW_PASSWORD", "password")
 AIRFLOW_TIMEOUT = 30  # seconds to wait for one call
 
-# S3 as your machine reaches it, for uploading the DAGs.
-S3_ENDPOINT = os.getenv("AIRQ_S3_ENDPOINT", "http://127.0.0.1:8333")
-S3_ACCESS_KEY = "user"
-S3_SECRET_KEY = "password"
+# Where the DAGs are uploaded, in the S3 storage above.
 DAG_BUCKET = "airflow"
 DAG_PREFIX = "dags"
 # The keys under the DAG prefix that are this project's: its `airq_` DAGs and the package. Other

@@ -26,21 +26,49 @@ def yesterday() -> date:
     return datetime.now(UTC).date() - timedelta(days=1)
 
 
-def last_day() -> date:
-    """Returns the last day the project treats as measured, the default end of every pipeline.
-
-    It is the fixed `config.END_DATE`, so the data and every figure computed from it are the same
-    on every run. `AIRQ_END_DATE=yesterday` follows the clock instead.
+def last_tuesday() -> date:
+    """Returns the most recent Tuesday before today's UTC date.
 
     Returns:
-        The last measured day.
+        A Tuesday from one to seven days before today.
+    """
+    today = datetime.now(UTC).date()
+    return today - timedelta(days=(today.weekday() - 1) % 7 or 7)
+
+
+def chosen_end() -> date:
+    """Returns the end date a new run chooses: `config.END_DATE`, or the most recent Tuesday.
+
+    `load --reset` stores it with the data, and every later step reads it back with `last_day()`.
+
+    Returns:
+        The day `AIRQ_END_DATE` names, yesterday for `yesterday`, or `last_tuesday()` when it is empty.
 
     Raises:
-        ValueError: When `config.END_DATE` is neither `yesterday` nor YYYY-MM-DD.
+        ValueError: When `config.END_DATE` is none of the three forms.
     """
+    if not config.END_DATE:
+        return last_tuesday()
     if config.END_DATE == "yesterday":
         return yesterday()
     return date.fromisoformat(config.END_DATE)
+
+
+def last_day() -> date:
+    """Returns the run's last day of data, the default end of every pipeline.
+
+    It is the end date that `load --reset` chose and stored on the tables, so every step of a run
+    uses the same day, whenever it runs.
+
+    Returns:
+        The stored end date.
+
+    Raises:
+        LookupError: When the tables do not exist, so `load --reset` has not run.
+    """
+    from airq.stores import iceberg
+
+    return iceberg.stored_settings().end_date
 
 
 def today() -> date:

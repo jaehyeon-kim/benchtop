@@ -1,7 +1,7 @@
 """Forecasts the next seven days of PM2.5 as of a date, with the champion and the challenger.
 
 python -m airq.inference.infer                    # as of the newest measured day
-python -m airq.inference.infer --as-of 2026-12-01
+python -m airq.inference.infer --as-of YYYY-MM-DD        # as of an earlier measured day
 python -m airq.inference.infer --days 60          # a backtest: the last 60 as-of dates
 python -m airq.inference.infer --hindcast         # score stored predictions against measurements
 """

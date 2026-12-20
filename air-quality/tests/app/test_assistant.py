@@ -71,9 +71,10 @@ def test_get_forecast_names_each_day_and_value(forecasts):
 
 def test_get_forecast_of_several_days_names_the_lowest_and_the_highest(forecasts):
     answer = assistant.get_forecast(context(), ["tomorrow", "in 2 days", "in 3 days"])
-    assert (
+    # The last line carries every day as well, because the model copies it alone.
+    assert answer.splitlines()[-1] == (
+        "All 3 days: Sunday 2026-11-29 10.3, Monday 2026-11-30 11.6, Tuesday 2026-12-01 14.1. "
         "Lowest: Sunday 2026-11-29 at 10.3. Highest: Tuesday 2026-12-01 at 14.1."
-        in answer
     )
 
 
@@ -100,10 +101,42 @@ def test_get_observed_reads_only_days_that_have_ended(forecasts):
     assert "measured 21.0" in assistant.get_observed(context(), ["yesterday"])
 
 
+def test_get_observed_places_the_level_against_the_who_guideline(
+    forecasts, monkeypatch
+):
+    # The model called a level "good" with nothing to go on, so the tool says where it stands.
+    assert (
+        "measured 21.0, above the WHO's 24-hour guideline for PM2.5."
+        in assistant.get_observed(context(), ["yesterday"])
+    )
+    monkeypatch.setattr(reports, "observed", lambda day, today: 15.0)
+    assert (
+        "measured 15.0, within the WHO's 24-hour guideline"
+        in assistant.get_observed(context(), ["yesterday"])
+    )
+
+
 def test_model_error_names_the_more_accurate_model(forecasts):
     answer = assistant.get_model_error(context())
     assert "champion" in answer and "challenger" in answer
-    assert "The challenger has been more accurate" in answer
+    # The last line carries both errors, because the model copies it alone.
+    assert answer.splitlines()[-1] == (
+        "The challenger (model version 3) has been more accurate, with a mean absolute error of 1.60"
+        " against the champion's 2.80."
+    )
+
+
+def test_model_error_with_one_model_scored_makes_no_comparison(forecasts, monkeypatch):
+    monkeypatch.setattr(
+        reports,
+        "model_error",
+        lambda today, last_days=30: {"challenger": reports.ModelError(1, 6.55)},
+    )
+    answer = assistant.get_model_error(context())
+    assert answer.splitlines()[-1] == (
+        "Neither model can be called more accurate: only the challenger (model version 1) has scored "
+        "forecasts over the last 30 days, with a mean absolute error of 6.55, and the champion has none to compare with."
+    )
 
 
 def test_the_agent_calls_a_tool_and_answers(forecasts):

@@ -15,6 +15,8 @@ from airq.core import config
 
 with DAG(
     dag_id="airq_assistant_eval",
+    # Airflow creates a new DAG paused, and a paused DAG never runs on its schedule or its assets.
+    is_paused_upon_creation=False,
     schedule=[Asset(config.ASSET_FORECASTS)],
     catchup=False,
     tags=["airq"],

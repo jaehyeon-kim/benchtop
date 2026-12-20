@@ -99,7 +99,7 @@ def run(
     def predict(question: str, today: str) -> str:
         return app.ask(question, date.fromisoformat(today)).text
 
-    checks = [scorers.tool_called, scorers.value_correct]
+    checks = [scorers.tool_called, scorers.value_correct, scorers.dates_right]
     if with_judge:
         checks.append(judge.judge())
     with mlflow.start_run(run_name=f"airq-assistant-v{prompt_version}-{model_name}"):

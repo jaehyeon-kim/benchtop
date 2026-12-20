@@ -4,8 +4,9 @@
     python -m airq.app.evaluation judge-check --split test           # once: the judge's rates
     python -m airq.app.evaluation judge-check --split test --align   # align on dev, check on test
 
-`judge_labels.json` holds answers whose label is known by construction: a pass answer names the
-day of every value, and each fail answer is a pass answer with one day removed or made vague. Each
+`judge_labels.json` holds labelled answers: a pass answer names the day of every value, and each
+fail answer is a pass answer with one day removed or made vague. A pass answer is made by
+construction or taken unchanged from an evaluation trace, as its `source` says. Each
 answer has a split: `train` gives the judge prompt its examples, `dev` is where the prompt is
 improved, and `test` gives the judge's rates. A check is an MLflow run in the experiment
 `airq-judge`, with the rates, the split sizes and every disagreement.
@@ -263,8 +264,35 @@ def _is_judge_verdict(assessment) -> bool:
     return assessment.name == config.JUDGE_NAME and isinstance(assessment.value, bool)
 
 
-def _judge_verdicts(run_id: str) -> list[bool]:
-    """Returns the judge's verdicts on the answers of an evaluation run, leaving out failed calls."""
+def verdicts_of(traces) -> tuple[list[bool], list[str]]:
+    """Returns the judge's verdicts on the traces, and the ids of the traces the judge gave none.
+
+    A judge call that fails, such as a reply cut off at its token limit, leaves an assessment with
+    no value. Such an answer has no verdict, so it is counted here rather than dropped.
+
+    Args:
+        traces: The traces of an evaluation run.
+
+    Returns:
+        The verdicts, and the trace ids with no verdict; both empty when the run used no judge.
+    """
+    verdicts, missing = [], []
+    for trace in traces:
+        found = [a.value for a in trace.info.assessments if _is_judge_verdict(a)]
+        if found:
+            verdicts.append(found[0])
+        else:
+            missing.append(trace.info.trace_id)
+    if not verdicts and not any(
+        a.name == config.JUDGE_NAME for trace in traces for a in trace.info.assessments
+    ):
+        # A run with `--no-judge` has no judge assessment at all, so no answer is missing one.
+        return [], []
+    return verdicts, missing
+
+
+def _judge_verdicts(run_id: str) -> tuple[list[bool], list[str]]:
+    """Returns the judge's verdicts on the answers of an evaluation run, and the trace ids with none."""
     experiment = mlflow.get_experiment_by_name(config.ASSISTANT_EXPERIMENT)
     traces = mlflow.search_traces(
         locations=[experiment.experiment_id],
@@ -272,12 +300,7 @@ def _judge_verdicts(run_id: str) -> list[bool]:
         return_type="list",
         max_results=1000,
     )
-    verdicts = []
-    for trace in traces:
-        for assessment in trace.info.assessments:
-            if _is_judge_verdict(assessment):
-                verdicts.append(assessment.value)
-    return verdicts
+    return verdicts_of(traces)
 
 
 def corrected(
@@ -318,18 +341,31 @@ def correction_line(run_id: str, model: str = config.JUDGE_MODEL) -> str | None:
     """Returns the line `run` and `report` print for the judge's corrected pass rate in a run.
 
     The rates are those of the newest judge-check run on test for the judge model. It is None when
-    the run has no judge verdicts, as after `--no-judge`.
+    the run used no judge, as after `--no-judge`. Answers the judge gave no verdict are named on a
+    second line, with their trace ids, and the rate says how many answers it covers.
 
     Args:
         run_id: The evaluation run.
         model: The judge's MLflow model name.
 
     Returns:
-        The line, or None when the run has no judge verdicts.
+        The line, or None when the run used no judge.
     """
-    verdicts = _judge_verdicts(run_id)
-    if not verdicts:
+    verdicts, missing = _judge_verdicts(run_id)
+    if not verdicts and not missing:
         return None
+    return _with_missing(
+        _rate_line(verdicts, model, len(verdicts) + len(missing)), missing
+    )
+
+
+def _rate_line(verdicts: list[bool], model: str, total: int) -> str:
+    """Returns the judge's corrected pass rate over the verdicts, or why it is not corrected.
+
+    `total` is the number of answers, so a rate over fewer verdicts says how many it covers.
+    """
+    if not verdicts:
+        return f"{config.JUDGE_NAME} has no rate: the judge gave no verdict"
     test_run = _newest_check(model)
     if test_run is None:
         return (
@@ -342,7 +378,22 @@ def correction_line(run_id: str, model: str = config.JUDGE_MODEL) -> str | None:
     return (
         f"{config.JUDGE_NAME} corrected for the judge's test rates "
         f"(TPR {test_rates.tpr}, TNR {test_rates.tnr}): {found.rate}, "
-        f"95% interval {found.low} to {found.high}, from {found.raw} on {found.answers} answers"
+        f"95% interval {found.low} to {found.high}, from {found.raw} on {_covered(found.answers, total)}"
+    )
+
+
+def _covered(answers: int, total: int) -> str:
+    """Returns `56 answers`, or `55 of 56 answers` when some answers have no verdict."""
+    return f"{answers} answers" if answers == total else f"{answers} of {total} answers"
+
+
+def _with_missing(line: str, missing: list[str]) -> str:
+    """Adds a line with how many answers the judge gave no verdict, and their trace ids."""
+    if not missing:
+        return line
+    return (
+        f"{line}\nNo {config.JUDGE_NAME} verdict on {len(missing)} of the answers, "
+        f"which the rate leaves out: {', '.join(missing)}"
     )
 
 

@@ -1,4 +1,4 @@
-"""Uploads the DAGs, checks that Airflow imports them, and unpauses them.
+"""Uploads the DAGs and checks that Airflow imports them. Each DAG is created unpaused.
 
 python -m airq.stores.deploy_dags
 """
@@ -56,19 +56,8 @@ def _listed_dags() -> list[str] | None:
     return sorted(dags) if set(config.DAG_IDS) <= set(dags) else None
 
 
-def _unpause(dag_id: str) -> None:
-    """Unpauses one DAG."""
-    reply = requests.patch(
-        f"{config.AIRFLOW_URL}/api/v2/dags/{dag_id}",
-        json={"is_paused": False},
-        headers=airflow.headers(),
-        timeout=config.AIRFLOW_TIMEOUT,
-    )
-    reply.raise_for_status()
-
-
 def main() -> None:
-    """Uploads the DAGs, checks that Airflow imports all four, and unpauses them."""
+    """Uploads the DAGs and checks that Airflow imports all four."""
     _wait_for(
         "Airflow's API answering",
         lambda: airflow.token() or None,
@@ -83,9 +72,6 @@ def main() -> None:
         "Run `docker exec airflow airflow dags list-import-errors`.",
     )
     print(f"DAGs listed, with no import errors: {', '.join(dags)}")
-    for dag_id in config.DAG_IDS:
-        _unpause(dag_id)
-    print(f"Unpaused: {', '.join(config.DAG_IDS)}")
 
 
 if __name__ == "__main__":

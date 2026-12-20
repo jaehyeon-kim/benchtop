@@ -92,6 +92,9 @@ ALIGN_MODEL = os.getenv(
 # The name of the judge's scorer in an evaluation, and the experiment that keeps each check of the
 # judge against the labelled answers, with the splits of those answers.
 JUDGE_NAME = "names_day_and_value"
+# The WHO's 24-hour guideline for PM2.5 in micrograms per cubic metre (WHO global air quality
+# guidelines, 2021). A day's measured mean is compared with it.
+WHO_PM25_24H_GUIDELINE = 15.0
 JUDGE_EXPERIMENT = "airq-judge"
 SPLITS = ("train", "dev", "test")
 # The embedding model that MLflow's align() uses to find similar labelled answers.

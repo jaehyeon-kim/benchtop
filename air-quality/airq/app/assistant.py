@@ -102,7 +102,8 @@ def get_forecast(ctx: RunContext[date], days: list[str]) -> str:
         days: The days as the user wrote them, such as "tomorrow" or "next Saturday".
 
     Returns:
-        One line for each day, and a line naming the lowest and the highest of several.
+        One line for each day, and for several days a last line with every day's value, the lowest
+        and the highest.
     """
     parsed = _parse_days(days, ctx.deps)
     lines = [f"Could not read the day {text!r}." for text in parsed.unread]
@@ -117,11 +118,15 @@ def get_forecast(ctx: RunContext[date], days: list[str]) -> str:
                 f"{_label(day)}: forecast {forecast.value:.1f} (champion, model version {forecast.model_version}, {forecast.lead_days} days ahead)."
             )
     if len(made) > 1:
-        # A small model picks the lowest or the highest of several values unreliably, so the tool says it.
+        # A small model picks the lowest or the highest of several values unreliably, so the tool says
+        # it. The model copies this last line alone, and with only the two extremes in it, it left out
+        # the day between them, so the line carries every day's value too.
         lowest = min(made, key=lambda item: item.value)
         highest = max(made, key=lambda item: item.value)
+        every = ", ".join(f"{_label(item.day)} {item.value:.1f}" for item in made)
         lines.append(
-            f"Lowest: {_label(lowest.day)} at {lowest.value:.1f}. Highest: {_label(highest.day)} at {highest.value:.1f}."
+            f"All {len(made)} days: {every}. Lowest: {_label(lowest.day)} at {lowest.value:.1f}. "
+            f"Highest: {_label(highest.day)} at {highest.value:.1f}."
         )
     return "\n".join(lines)
 
@@ -167,7 +172,8 @@ def get_observed(ctx: RunContext[date], days: list[str]) -> str:
         days: The days as the user wrote them, such as "yesterday" or "1 December".
 
     Returns:
-        One line for each day, with the measured value or a note that there is none.
+        One line for each day, with the measured value and whether it is above the WHO's 24-hour
+        guideline, or a note that there is none.
     """
     parsed = _parse_days(days, ctx.deps)
     lines = [f"Could not read the day {text!r}." for text in parsed.unread]
@@ -176,7 +182,12 @@ def get_observed(ctx: RunContext[date], days: list[str]) -> str:
         if value is None:
             lines.append(f"{_label(day)}: no measurement for this day.")
         else:
-            lines.append(f"{_label(day)}: measured {value:.1f}.")
+            # The model called 15.9 "good" with nothing to go on, so the tool says where the level
+            # stands. The sentence has no number, so the guideline is not read as a day's value.
+            place = "above" if value > config.WHO_PM25_24H_GUIDELINE else "within"
+            lines.append(
+                f"{_label(day)}: measured {value:.1f}, {place} the WHO's 24-hour guideline for PM2.5."
+            )
     return "\n".join(lines)
 
 
@@ -188,7 +199,8 @@ def get_model_error(ctx: RunContext[date], last_days: int = 30) -> str:
         last_days: How many days before today to score.
 
     Returns:
-        One line for each role, and a line naming the more accurate one when there are two.
+        One line for each role, and a last line that compares the two with both errors, or says
+        that only one has been scored.
     """
     errors = reports.model_error(ctx.deps, last_days)
     if not errors:
@@ -197,9 +209,24 @@ def get_model_error(ctx: RunContext[date], last_days: int = 30) -> str:
         f"{role} (model version {scored.version}): mean absolute error {scored.error:.2f} over the last {last_days} days."
         for role, scored in errors.items()
     ]
+    # The small model copies the last line alone, so it carries both errors, and with one model
+    # scored it says so: from a single line the model claimed that model was the more accurate.
     if len(errors) == 2:
-        better = min(errors, key=lambda role: errors[role].error)
-        lines.append(f"The {better} has been more accurate.")
+        better, worse = sorted(errors, key=lambda role: errors[role].error)
+        lines.append(
+            f"The {better} (model version {errors[better].version}) has been more accurate, with a mean "
+            f"absolute error of {errors[better].error:.2f} against the {worse}'s {errors[worse].error:.2f}."
+        )
+    else:
+        # With a line that only said the two could not be compared, the model still answered with
+        # the question's words, "the challenger has been more accurate", so the line answers it.
+        (only,) = errors
+        other = "challenger" if only == "champion" else "champion"
+        lines.append(
+            f"Neither model can be called more accurate: only the {only} (model version {errors[only].version}) "
+            f"has scored forecasts over the last {last_days} days, with a mean absolute error of "
+            f"{errors[only].error:.2f}, and the {other} has none to compare with."
+        )
     return "\n".join(lines)
 
 

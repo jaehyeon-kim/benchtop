@@ -345,9 +345,9 @@ python -m airq.app.assistant 'Which model has been more accurate over the last 3
 ```text
 prompt version 1 registered, production points at it
 Tomorrow, Thursday 2026-12-17, the forecast PM2.5 is 13.0 micrograms per cubic metre.
-Yesterday, PM2.5 was 17.7 micrograms per cubic metre.
+Yesterday, PM2.5 was 17.7 micrograms per cubic metre, which exceeds the WHO's 24-hour guideline for PM2.5.
 Sunday 2026-12-20 has cleaner air than Saturday 2026-12-19, with a PM2.5 level of 14.0 micrograms per cubic metre compared to 14.6.
-The champion model (version 2) has been more accurate over the last 30 days, with a mean absolute error of 1.49 micrograms per cubic metre, compared to the challenger model (version 1) at 2.88 micrograms per cubic metre.
+The champion (model version 2) has been more accurate over the last 30 days, with a mean absolute error of 1.49, compared to the challenger's 2.88.
 ```
 
 Each answer is followed by a `trace` line, left out here. All four answers are right, but four answers say little about a prompt. The rest of this section measures the answers over many questions and improves them.
@@ -379,18 +379,19 @@ python -m airq.app.evaluation run --prompt 1
 
 ```text
 dataset airq-assistant-questions: 56 records
-run b99b20221ecf412ba0d26a7492cc790b
-{'value_correct': 0.893, 'tool_called': 1.0, 'names_day_and_value': 1.0, 'questions': 56, 'latency_seconds': 3.1, 'tokens': 1765}
+run 94528431b4934a18a481444c96bd82d5
+{'tool_called': 1.0, 'value_correct': 0.893, 'dates_right': 1.0, 'names_day_and_value': 1.0, 'questions': 56, 'latency_seconds': 2.95, 'tokens': 1853}
 names_day_and_value is not corrected: the judge has no check on test yet, see judge-check
 ```
 
-Three scorers mark each answer:
+Four scorers mark each answer:
 
 - `value_correct`: the numbers match the tables, and a comparison names the right day.
 - `tool_called`: the right function ran.
+- `dates_right`: every date the answer writes is a day the question asks about, with its right weekday.
 - `names_day_and_value`: a judge, a second language model, checks that each value comes with its day. A judge can misread an answer, so [Check the judge](#check-the-judge) measures how often it does before its score is used.
 
-Version 1 gets 50 of 56 values right and calls the right function for all 56. The latency, in seconds per answer, depends on your machine. The `run` line names the evaluation's run in MLflow, and its id differs on every run. The last line says that the judge's pass rate is not corrected for how often the judge errs, because the judge has not been checked yet; [Check the judge](#check-the-judge) does that.
+Version 1 gets 50 of 56 values right, calls the right function for all 56 and writes no wrong date. The latency, in seconds per answer, depends on your machine. The `run` line names the evaluation's run in MLflow, and its id differs on every run. The last line says that the judge's pass rate is not corrected for how often the judge errs, because the judge has not been checked yet; [Check the judge](#check-the-judge) does that.
 
 ### Gate prompt version 2
 
@@ -404,10 +405,11 @@ python -m airq.app.evaluation gate --candidate 2 --baseline 1
 
 ```text
 prompt version 2 holds the rules
-run 1d37ae6c16ca4e73b556e2c8ecb1971d
-{'tool_called': 1.0, 'value_correct': 1.0, 'names_day_and_value': 1.0, 'questions': 56, 'latency_seconds': 3.79, 'tokens': 2112}
+run bc48f5297717462c81f5f803cc65a0ca
+{'tool_called': 1.0, 'dates_right': 1.0, 'value_correct': 1.0, 'names_day_and_value': 1.0, 'questions': 56, 'latency_seconds': 4.02, 'tokens': 2203}
 names_day_and_value is not corrected: the judge has no check on test yet, see judge-check
              scorer  baseline_mean  candidate_mean  changed  p_value
+        dates_right          1.000             1.0        0    1.000
 names_day_and_value          1.000             1.0        0    1.000
         tool_called          1.000             1.0        0    1.000
       value_correct          0.893             1.0        6    0.031
@@ -417,11 +419,11 @@ gate passed: production now points at prompt version 2
 `value_correct` rose from 0.893 to 1.0. Six answers changed, all from wrong to right. McNemar's test, which looks only at the answers that changed, gives p = 0.031, below the 0.05 the gate needs. [Concepts](docs/concepts.md#evaluation) explains the test and why the gate looks at `value_correct` alone. Ask the third and fourth questions again:
 
 ```text
-Sunday 2026-12-20 has cleaner air with a PM2.5 level of 14.0 micrograms per cubic metre, compared to Saturday 2026-12-19's 14.6 micrograms per cubic metre.
+Sunday 2026-12-20 has cleaner air than Saturday 2026-12-19, with a PM2.5 level of 14.0 micrograms per cubic metre compared to 14.6 micrograms per cubic metre.
 The champion (model version 2) has been more accurate over the last 30 days, with a mean absolute error of 1.49, compared to the challenger (model version 1)'s error of 2.88.
 ```
 
-Both answers are still right. A small model can read "higher" as better and name the dirtier day as the cleaner one, so `compare_forecast` says which day has the cleaner air instead of leaving it to the model. A small model still makes mistakes that 56 questions do not catch, and [Turn a thumbs down into a test](#turn-a-thumbs-down-into-a-test) shows how such an answer becomes a new question in the set.
+Both answers are still right. A small model can read "higher" as better and name the dirtier day as the cleaner one, so `compare_forecast` says which day has the cleaner air instead of leaving it to the model. A small model still makes mistakes that 56 questions do not catch, and [Turn a thumbs down into a test](#turn-a-thumbs-down-into-a-test) shows how such an answer becomes a new question in the set. Reading the answers one by one finds what the scores miss: [Error analysis](docs/error-analysis.md) groups the faults found in 117 answers and says what each changed, such as `dates_right` and the WHO guideline in `get_observed`.
 
 Reload the app's page. The Assistant tab now uses version 2, with a thumbs up and a thumbs down on each answer:
 
@@ -429,17 +431,18 @@ Reload the app's page. The Assistant tab now uses version 2, with a thumbs up an
 
 ### Check the judge
 
-The judge's score means something only when the judge agrees with known labels. `airq/app/judge_labels.json` holds 100 answers, half that pass and half that fail. Each label is known from how the answer was written, not from a person reading it: each fail answer is a pass answer with one day removed or made vague, such as "later" in place of "Saturday". The judge's prompt was improved on part of them, and the other 42, the test answers, measure the judge on answers the prompt work never used. Check the judge on test. It takes about 2 minutes:
+The judge's score means something only when the judge agrees with known labels. `airq/app/judge_labels.json` holds 138 answers, half that pass and half that fail. Most were written to a known label: each fail answer is a pass answer with one day removed or made vague, such as "later" in place of "Saturday". 19 pass answers are the assistant's own, taken from an evaluation's traces and labelled against the judge's rule by the agent that built this project. No person who knows air quality labelled them. The judge's prompt was improved on part of them, and the other 56, the test answers, measure the judge on answers the prompt work never used. Check the judge on test. It takes about 2 minutes:
 
 ```bash
 python -m airq.app.evaluation judge-check --split test
 ```
 
 ```text
-judge check on test: TPR 1.0 on 21 passes, TNR 1.0 on 21 fails, 2.66 seconds a verdict, memory 5.0 GB, run f3a284d8c601473ea490cb4b356dc497
+judge check on test: TPR 0.964 on 28 passes, TNR 1.0 on 28 fails, 2.67 seconds a verdict, memory 5.0 GB, run 27c9071748834cb38da7423e8e461528
+{"case": "forecast-12-pass", "label": true, "verdict": false, "answer": "The forecast for tomorrow is 12.5 micrograms per cubic metre of PM2.5.", "rationale": "The answer states a PM2.5 value (12.5) but does not specify which day it corresponds to, as 'tomorrow' in the question is not repeated in the answer."}
 ```
 
-The true positive rate (TPR) is the share of pass answers the judge passes, and the true negative rate (TNR) is the share of fail answers it fails. A line for each answer the judge got wrong, with its reason, would follow; here there is none. The check is a run in MLflow's experiment `airq-judge`, and the run id differs on every run. Both rates are above 0.80, the minimum before a check may decide anything, so the judge's score can be trusted. The gate still decides on `value_correct` alone, as [Concepts](docs/concepts.md#evaluation) explains. [Judge](docs/judge.md) explains how the labels were built and how the prompt was improved.
+The true positive rate (TPR) is the share of pass answers the judge passes, and the true negative rate (TNR) is the share of fail answers it fails. A line follows for each answer the judge got wrong, with its reason: here it read the answer's "tomorrow" as the question's. The check is a run in MLflow's experiment `airq-judge`, and the run id differs on every run. Both rates are above 0.90, and so above 0.80, the minimum before a check may decide anything, so the judge's score can be trusted. The gate still decides on `value_correct` alone, as [Concepts](docs/concepts.md#evaluation) explains. [Judge](docs/judge.md) explains how the labels were built and how the prompt was improved.
 
 A raw pass rate from a judge that misses some passes and some fails is off by a known amount. `run` and `report` now print the judge's pass rate corrected for its test rates, with a 95% interval:
 
@@ -448,11 +451,11 @@ python -m airq.app.evaluation report --prompt 2
 ```
 
 ```text
-{'tool_called': 1.0, 'value_correct': 1.0, 'names_day_and_value': 1.0, 'questions': 56, 'latency_seconds': 3.79, 'tokens': 2112}
-names_day_and_value corrected for the judge's test rates (TPR 1.0, TNR 1.0): 1.0, 95% interval 1.0 to 1.0, from 1.0 on 56 answers
+{'tool_called': 1.0, 'dates_right': 1.0, 'value_correct': 1.0, 'names_day_and_value': 1.0, 'questions': 56, 'latency_seconds': 4.02, 'tokens': 2203}
+names_day_and_value corrected for the judge's test rates (TPR 0.964, TNR 1.0): 1.0, 95% interval 1.0 to 1.0, from 1.0 on 56 answers
 ```
 
-With both test rates at 1.0 the correction changes nothing. A judge that misses some answers gets a corrected rate that differs from the raw one, with a wider interval.
+With both test rates at 1.0 the correction changes nothing. A judge that misses some answers gets a corrected rate that differs from the raw one, with a wider interval. When a judge call fails, as a reply cut off at its token limit does, that answer has no verdict: the line then says `55 of 56 answers`, and a second line names the answers with no verdict by their trace ids.
 
 ### Turn a thumbs down into a test
 
@@ -466,7 +469,7 @@ python -m airq.app.feedback merge
 
 ```text
 Thursday 2026-12-17 has the cleanest air with a PM2.5 level of 13.0 micrograms per cubic metre.
-sent a thumbs down on tr-96f7c356cb6e4e179270a23abcfb1fdc
+sent a thumbs down on tr-ca880897f636e0352b9401bfe492e304
 merged 1 rejected question into airq-assistant-questions
 ```
 
@@ -483,7 +486,7 @@ Airflow runs the same pipelines as DAGs, its name for scheduled pipelines, so no
 | `airq_inference` | after each `airq_features` run and each model change | `python -m airq.inference.infer` |
 | `airq_assistant_eval` | after the forecasts that follow a model change | `python -m airq.app.evaluation run` |
 
-A DAG announces an asset, a named event, when it finishes, and the DAGs scheduled on that asset start, so no DAG calls another. Registering the features and promoting a version stay commands. Upload the DAGs and turn them on:
+A DAG announces an asset, a named event, when it finishes, and the DAGs scheduled on that asset start, so no DAG calls another. Registering the features and promoting a version stay commands. Airflow creates a new DAG paused, so each DAG here sets `is_paused_upon_creation=False` and is on from its upload. Upload the DAGs:
 
 ```bash
 python -m airq.stores.deploy_dags
@@ -492,7 +495,6 @@ python -m airq.stores.deploy_dags
 ```text
 DAG files uploaded: 42
 DAGs listed, with no import errors: airq_assistant_eval, airq_features, airq_inference, airq_training
-Unpaused: airq_features, airq_training, airq_inference, airq_assistant_eval
 ```
 
 Nothing runs yet. `airq_features` first runs at the next 00:00 UTC and loads the day before it, but never a day after the end date, the last day of data. The step below starts the other DAGs. Run `python -m airq.stores.deploy_dags` again after you change a file in `dags` or `airq`.

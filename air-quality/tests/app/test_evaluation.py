@@ -41,6 +41,38 @@ def check(kind, days, answer, order="max"):
 def test_numbers_leave_out_dates_units_and_versions():
     text = "Sunday 2026-11-29 PM2.5 is 10.3 µg/m³ (model version 1, 2 days ahead)."
     assert scorers.numbers_in(text) == [10.3]
+    # A date with a month name is not a value either, or 2026 would be the worst day's level.
+    assert scorers.numbers_in("Sunday, November 29, 2026, will be 10.3.") == [10.3]
+
+
+def test_every_written_date_is_a_day_the_question_covers():
+    days = [date(2026, 11, 29), date(2026, 11, 30)]
+    assert (
+        scorers.wrong_dates(
+            "Sunday 2026-11-29: 10.3. Monday, November 30, 2026: 11.6.", days
+        )
+        == []
+    )
+    # The error analysis found "Yesterday, June 2026" for a day in December.
+    assert scorers.wrong_dates("Yesterday, June 2026, it was 8.2.", days) == [
+        "June 2026"
+    ]
+    assert scorers.wrong_dates("Tuesday 2026-11-29 is 10.3.", days) == [
+        "Tuesday 2026-11-29"
+    ]
+    assert scorers.wrong_dates("On 2026-12-01 it is 14.1.", days) == ["2026-12-01"]
+
+
+def test_dates_right_passes_a_question_that_covers_no_day():
+    expectations = {
+        "kind": "model_error",
+        "tool": "get_model_error",
+        "days": [],
+        "order": "max",
+    }
+    assert scorers.dates_right(
+        outputs="Over the last 30 days ...", expectations=expectations
+    ).value
 
 
 def test_a_forecast_answer_with_the_value_passes(tables):
@@ -184,6 +216,14 @@ def test_the_conclusion_is_found_wherever_it_sits_in_the_answer(tables):
     ).value
     assert compare(
         "Monday's 11.6 is higher than Sunday's 10.3, so Sunday has cleaner air."
+    ).value
+
+
+def test_a_day_named_after_compared_to_is_not_the_subject(tables):
+    # The answer of the error analysis that the scorer failed: Monday follows `compared to`.
+    assert compare(
+        "Sunday will be better than Monday because it has a lower PM2.5 level of 10.3 compared"
+        " to Monday's 11.6, which means cleaner air on Sunday."
     ).value
 
 

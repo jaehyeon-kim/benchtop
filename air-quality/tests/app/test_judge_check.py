@@ -107,11 +107,11 @@ def kept_run(run_id):
     return only
 
 
-def kept_base_run_on_rewritten_test_answers():
-    """The kept check of the newest prompt version of the base judge on the rewritten test answers."""
+def kept_base_run_on_newest_test_answers():
+    """The kept check of the newest prompt version of the base judge on the newest test answers."""
     found = []
     for run in RUNS:
-        if run["test_answers"] == "rewritten" and run["judge"] == "base":
+        if run["test_answers"] == "traces" and run["judge"] == "base":
             found.append(run)
     newest = max(run["prompt"] for run in found)
     (only,) = [run for run in found if run["prompt"] == newest]
@@ -144,7 +144,7 @@ def check_docs_table(doc):
         "Memory (GB)": "memory_gb",
     }
     rows = table_rows(doc)
-    assert len(rows) == 12
+    assert len(rows) == 17
     for row in rows:
         run = kept_run(row["Run"])
         for header, field in columns.items():
@@ -177,8 +177,8 @@ def test_every_judge_check_the_docs_quote_is_a_kept_run():
     """Each rate in docs/judge.md and the README matches tests/judge_runs.jsonl."""
     doc = (config.PROJECT_ROOT / "docs" / "judge.md").read_text()
     check_docs_table(doc)
-    judge_test = kept_base_run_on_rewritten_test_answers()
-    stated = re.search(r"rewritten answers, TPR (\S+) and TNR (\S+)\.", doc)
+    judge_test = kept_base_run_on_newest_test_answers()
+    stated = re.search(r"test answers with traces, TPR (\S+) and TNR (\S+)\.", doc)
     assert (float(stated[1]), float(stated[2])) == (
         judge_test["tpr"],
         judge_test["tnr"],
@@ -315,3 +315,34 @@ def test_the_pass_rate_is_corrected_by_the_judge_test_rates():
     assert found.raw == 0.6
     assert found.rate == pytest.approx(0.4 / 0.7, abs=0.001)
     assert found.low <= found.rate <= found.high
+
+
+def trace(trace_id, *assessments):
+    """A trace with assessments, each a (name, value) pair."""
+    found = [SimpleNamespace(name=name, value=value) for name, value in assessments]
+    return SimpleNamespace(info=SimpleNamespace(trace_id=trace_id, assessments=found))
+
+
+def test_an_answer_the_judge_gave_no_verdict_is_counted_not_dropped():
+    traces = [
+        trace("tr-1", (config.JUDGE_NAME, True), ("value_correct", True)),
+        trace("tr-2", (config.JUDGE_NAME, None), ("value_correct", True)),
+        trace("tr-3", ("value_correct", False)),
+    ]
+    assert judge_check.verdicts_of(traces) == ([True], ["tr-2", "tr-3"])
+
+
+def test_a_run_without_the_judge_has_no_missing_verdict():
+    traces = [trace("tr-1", ("value_correct", True))]
+    assert judge_check.verdicts_of(traces) == ([], [])
+
+
+def test_the_line_names_the_answers_with_no_verdict(monkeypatch):
+    monkeypatch.setattr(
+        judge_check, "_judge_verdicts", lambda run_id: ([True], ["tr-2"])
+    )
+    monkeypatch.setattr(judge_check, "_newest_check", lambda model: None)
+    lines = judge_check.correction_line("run").splitlines()
+    assert lines[1] == (
+        f"No {config.JUDGE_NAME} verdict on 1 of the answers, which the rate leaves out: tr-2"
+    )

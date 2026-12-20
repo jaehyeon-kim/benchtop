@@ -4,18 +4,19 @@ The judge `names_day_and_value` checks one thing code cannot: that every PM2.5 v
 
 ## Labelled answers
 
-`airq/app/judge_labels.json` holds 100 answers with a pass or fail label, 50 of each. No person or model labelled an answer after reading it. Each label is known from how the answer was written:
+`airq/app/judge_labels.json` holds 138 answers with a pass or fail label, 69 of each. Each answer's `source` says where it came from. No domain expert labelled them: 119 are labelled by construction, and 19 are the assistant's own answers, labelled by the agent that built the project against the judge's written rule (21 Dec 2026):
 
 - A pass answer follows the shapes the assistant gives for each kind of question (a forecast, a comparison, a past measurement, several days, the worst or cleanest day, the models' error, and a decline). It names the day of every value it states. An answer about the models' error over 30 days, and an answer that declines, state no value of a day, so they pass.
-- A fail answer is a pass answer with one fault planted: the day of a value removed ("The forecast PM2.5 is 12.5"), or made vague ("Later: 15.7", "an earlier reading of 14.0"). Its `fault` field says which value lost its day. Some pass answers have two fail answers, with different faults.
+- A trace answer (`source` `trace`, with its `trace_id`) is an answer the assistant gave in an evaluation, unchanged, chosen from the [error analysis](error-analysis.md) to cover the shapes the assistant actually writes: "Tuesday's 13.6" with no date, several days in one line, "µg/m³", the models' error with "The champion model is more accurate", and answers that leave out a day the question asked about, two shapes the judge once failed. All 19 state every value with its day, so they pass.
+- A fail answer is a pass answer, constructed or from a trace, with one fault planted: the day of a value removed ("The forecast PM2.5 is 12.5"), or made vague ("Later: 15.7", "an earlier reading of 14.0"). Its `fault` field says which value lost its day. Some pass answers have two fail answers, with different faults.
 
 Each answer has a `split`, and a pass answer and the fail answers built from it share one, so no fail answer in test is a copy of a pass answer the judge saw. The test answers also use sentence forms and words that the train and dev answers do not: with dates, day and month names, and numbers replaced by placeholders, no test answer is 0.85 or more like a train or dev answer by Python's `difflib.SequenceMatcher`, and a test checks this:
 
 | Split | Answers | Pass | Fail | Used for |
 |---|---|---|---|---|
-| train | 16 | 8 | 8 | the examples in the judge's prompt |
-| dev | 42 | 21 | 21 | improving the prompt |
-| test | 42 | 21 | 21 | the judge's rates, run once |
+| train | 20 | 10 | 10 | the examples in the judge's prompt |
+| dev | 62 | 31 | 31 | improving the prompt |
+| test | 56 | 28 | 28 | the judge's rates, run once |
 
 ## Judge check
 
@@ -49,12 +50,15 @@ The prompt was improved on dev only, one change at a time, after reading every d
 | 5 | The reason is written before the verdict (`generate_rationale_first=True` in `make_judge`), and a day named only in the question does not count | In version 4 the reasons said every value had its day while the verdicts said false, because the verdict came first; and one fail passed on the question's "tomorrow" | 0.952 | 1.0 | 57612354 |
 | 6 | A reply limit of 800 tokens instead of 300 | In version 5 one reply ran past 300 tokens, so it could not be read and had no verdict | 1.0 | 1.0 | 3880f35f |
 | 7 | A reply limit of 2000 tokens instead of 800 | In an evaluation of the assistant, one reply argued whether "Tuesday's 13.6" needed a date and ran past 800 tokens, so it had no verdict. A sentence in the rule saying that a weekday alone names the day was tried instead, and it lowered the TNR to 0.952, because the judge then took the day from the question | 1.0 | 1.0 | 9eda49fd |
+| 7 | No change to the prompt's wording: the 17 trace answers and their fail answers joined the labels, 4 of them in train, so they joined the examples | The error analysis found the judge failing a right answer about the models' error, a shape the labels lacked | 1.0 | 0.931 | 1365ce26 |
+| 8 | Each example shows its question as well as its answer | With version 7's new examples the judge took "tomorrow" and "yesterday" from the question for two bare values: the examples showed answers only, so none showed a day that is in the question and not in the answer | 1.0 | 1.0 | 804ab906 |
+| 9 | A sentence in the rule: only the values the answer states are checked, so an answer that leaves out a day the question asks about still passes; two trace answers of that shape joined dev and test | In the results check's evaluation the judge failed an answer that named the day of both its values, because the question had asked for three days. Completeness is `value_correct`'s check | 1.0 | 1.0 | ebf0032f |
 
 No label was changed: no disagreement showed an answer whose label broke the rule it was built by.
 
 ## Test rates
 
-Version 6 ran once on the first test answers, and gave TPR 1.0 and TNR 1.0. A review then found that 12 of those 42 answers were near copies of train or dev answers, two of them the same sentence with another day and value, so the rates measured the prompt on sentence forms it was tuned on. The 16 answers of the 8 test groups with a near copy were rewritten in new sentence forms, each group keeping its pass answer, its fail answer and its split, and version 6 ran once on the rewritten test answers. Version 7, which only raises the reply limit, ran once on them too. The aligned judge (see Alignment) ran once on each. Each row is one run, kept in `tests/judge_runs.jsonl`:
+Version 6 ran once on the first test answers, and gave TPR 1.0 and TNR 1.0. A review then found that 12 of those 42 answers were near copies of train or dev answers, two of them the same sentence with another day and value, so the rates measured the prompt on sentence forms it was tuned on. The 16 answers of the 8 test groups with a near copy were rewritten in new sentence forms, each group keeping its pass answer, its fail answer and its split, and version 6 ran once on the rewritten test answers. Version 7, which only raises the reply limit, ran once on them too. On 21 Dec 2026 the trace answers joined test, and version 8 ran once on those test answers; version 9 ran once on them after one trace group moved to dev and one that leaves out a day joined test. The aligned judge (see Alignment) ran once on each. Each row is one run, kept in `tests/judge_runs.jsonl`:
 
 | Test answers | Judge | TPR | TNR | Seconds a verdict | Memory (GB) | Run |
 |---|---|---|---|---|---|---|
@@ -63,8 +67,10 @@ Version 6 ran once on the first test answers, and gave TPR 1.0 and TNR 1.0. A re
 | rewritten | version 6 | 1.0 | 1.0 | 3.0 | 5.0 | 81a9e8e6 |
 | rewritten | version 6, aligned | 1.0 | 0.952 | 2.85 | 5.0 | 0e1b886c |
 | rewritten | version 7 | 1.0 | 1.0 | 2.66 | 5.0 | f3a284d8 |
+| with traces | version 8 | 0.964 | 1.0 | 3.35 | 5.0 | d97d2522 |
+| with traces | version 9 | 0.964 | 1.0 | 2.67 | 5.0 | 27c90717 |
 
-The judge's test rates are those of version 7 on the rewritten answers, TPR 1.0 and TNR 1.0. Both are above the 0.80 a check needs before it may decide anything. The test answers come from the same construction as train and dev, so the rates measure agreement with these labels. When the assistant's answers take a shape the labels lack, add labelled answers of that shape and check again.
+The judge's test rates are those of version 9 on the test answers with traces, TPR 0.964 and TNR 1.0. Its one miss, the same as version 8's, failed "The forecast for tomorrow is 12.5", reading the answer's "tomorrow" as the question's. Both rates are above the 0.90 the guide aims for and the 0.80 a check needs before it may decide anything. The labels were made by construction and by the agent from the rule, not by a person who knows air quality, so the rates measure agreement with that rule. When the assistant's answers take a shape the labels lack, add labelled answers of that shape and check again.
 
 ## Corrected pass rate
 

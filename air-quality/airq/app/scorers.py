@@ -1,4 +1,4 @@
-"""The code scorers of the evaluation: the tool an answer called and the values it states."""
+"""The code scorers of the evaluation: the tool an answer called, the values it states and its dates."""
 
 import re
 from datetime import date
@@ -11,6 +11,17 @@ from airq.app import questions
 
 _TOLERANCE = 0.06  # answers give a value to one decimal place
 _ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_MONTHS = "january|february|march|april|may|june|july|august|september|october|november|december"
+# A date with a month name: `November 25, 2026`, `25 November 2026`, `November 25` or `June 2026`.
+_MONTH_DATE = re.compile(
+    rf"\b(?:(?:{_MONTHS})\s+\d{{1,2}}(?:,\s*\d{{4}})?|\d{{1,2}}\s+(?:{_MONTHS})(?:\s+\d{{4}})?"
+    rf"|(?:{_MONTHS})\s+\d{{4}})\b",
+    re.IGNORECASE,
+)
+_WEEKDAY_DATE = re.compile(
+    r"\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday),?\s+(\d{4}-\d{2}-\d{2})",
+    re.IGNORECASE,
+)
 _NUMBER = re.compile(r"-?\d+(?:\.\d+)?")
 # The words of a comparison's conclusion, in an answer.
 _CLEANER_WORDS = ("cleaner", "better", "lower", "fresher")
@@ -37,6 +48,7 @@ def numbers_in(text: str) -> list[float]:
         The numbers, in the order they are written.
     """
     text = _ISO_DATE.sub(" ", text)
+    text = _MONTH_DATE.sub(" ", text)
     text = re.sub(r"PM\s?(?:2\.5|10)|m³|m3|µg", " ", text, flags=re.IGNORECASE)
     text = re.sub(r"(?:model )?version \d+", " ", text, flags=re.IGNORECASE)
     text = re.sub(r"\d+\s+days?", " ", text, flags=re.IGNORECASE)
@@ -54,12 +66,18 @@ def _mentions(text: str, cleaner: date, other: date) -> list[_Mention]:
 
 
 def _follows_than(text: str, position: int) -> bool:
-    """Returns whether the word at `position` comes right after `than` or `than on`.
+    """Returns whether the word at `position` comes right after `than`, `compared to` or `compared with`.
 
-    A date written after its weekday, as in `than tuesday 2026-12-15`, is the same day, so it
-    counts as coming after `than` too.
+    Each of them names the day compared with, as in `than on tuesday` or `compared to tuesday's
+    13.6`. A date written after its weekday, as in `than tuesday 2026-12-15`, is the same day, so it
+    counts as coming after them too.
     """
-    return bool(re.search(r"\bthan\s+(?:on\s+)?(?:[a-z]+day,?\s+)?$", text[:position]))
+    return bool(
+        re.search(
+            r"\b(?:than|compared\s+(?:to|with))\s+(?:on\s+)?(?:[a-z]+day,?\s+)?$",
+            text[:position],
+        )
+    )
 
 
 def _subject(
@@ -164,6 +182,62 @@ def tool_called(outputs, expectations, trace) -> Feedback:
     return Feedback(
         value=ok, rationale=f"expected {expectations['tool']}, spans {sorted(names)}"
     )
+
+
+def wrong_dates(answer: str, days: list[date]) -> list[str]:
+    """Returns each date the answer writes that is not one of `days`, or whose weekday is wrong.
+
+    A date with a month and no day, such as `June 2026`, has to be the month of one of the days.
+
+    Args:
+        answer: The answer.
+        days: The days the question covers.
+
+    Returns:
+        The dates written wrongly, as the answer writes them.
+    """
+    wrong = []
+    for found in _ISO_DATE.finditer(answer):
+        if date.fromisoformat(found.group(0)) not in days:
+            wrong.append(found.group(0))
+    for found in _MONTH_DATE.finditer(answer):
+        text = found.group(0)
+        month = next(m for m in _MONTHS.split("|") if m in text.lower())
+        number = _MONTHS.split("|").index(month) + 1
+        day_part = re.search(r"\b(\d{1,2})\b(?!\d)", re.sub(r"\d{4}", " ", text))
+        year_part = re.search(r"\d{4}", text)
+        matches = [
+            day
+            for day in days
+            if day.month == number
+            and (day_part is None or day.day == int(day_part.group(1)))
+            and (year_part is None or day.year == int(year_part.group(0)))
+        ]
+        if not matches:
+            wrong.append(text)
+    for found in _WEEKDAY_DATE.finditer(answer):
+        if f"{date.fromisoformat(found.group(2)):%A}".lower() != found.group(1).lower():
+            wrong.append(found.group(0))
+    return wrong
+
+
+@scorer
+def dates_right(outputs, expectations) -> Feedback:
+    """Passes when every date the answer writes is a day the question covers, with its right weekday.
+
+    Args:
+        outputs: The answer.
+        expectations: The record's expectations, with the `days` the question covers.
+
+    Returns:
+        The pass or fail, with the dates written wrongly as its rationale. A question that covers
+        no day, such as one about the models' errors, passes.
+    """
+    days = [date.fromisoformat(item) for item in expectations["days"]]
+    if not days:
+        return Feedback(value=True, rationale="the question covers no day")
+    wrong = wrong_dates(outputs, days)
+    return Feedback(value=not wrong, rationale=f"dates written wrongly: {wrong}")
 
 
 @scorer

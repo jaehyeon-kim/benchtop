@@ -1,7 +1,7 @@
 """The judge of the evaluation: its rule, its examples from the labelled answers, and the MLflow judge.
 
-`judge_labels.json` holds answers with a pass or fail label known by construction. `judge_check.py`
-checks the judge against them.
+`judge_labels.json` holds answers with a pass or fail label, each made by construction or taken from
+an evaluation trace and labelled against the rule. `judge_check.py` checks the judge against them.
 """
 
 import json
@@ -26,6 +26,8 @@ in 2 days or 3 days ago.
 - Words that do not say which single day, such as soon, later or it, do not name a day.
 - A model's mean absolute error over the last 30 days is not the value of a day, so it needs no day.
 - An answer that states no PM2.5 value passes.
+- Only the values the answer states are checked. An answer that leaves out a day the question asks \
+about still passes when every value it states has its day: whether it is complete is checked elsewhere.
 
 Answer true when every value is stated with its day, and false when any value is not."""
 # Why a pass answer passes, for the kinds of question that need no day for every value.
@@ -70,13 +72,17 @@ def judge_examples() -> str:
     Only train answers are examples, so dev and test measure the judge on answers it has not seen.
 
     Returns:
-        One `Answer:` and `Verdict:` pair for each train answer, separated by blank lines.
+        One `Question:`, `Answer:` and `Verdict:` group for each train answer, separated by
+        blank lines.
     """
     examples = []
     for case in labelled_cases("train"):
         verdict = "true" if case["label"] else "false"
+        # With the question shown, an example whose day is only in the question shows that it does
+        # not count. Without it, the judge took "yesterday" from the question for a bare value.
         examples.append(
-            f"Answer: {case['answer']}\nVerdict: {verdict} ({_reason(case)})"
+            f"Question: {case['question']}\nAnswer: {case['answer']}\n"
+            f"Verdict: {verdict} ({_reason(case)})"
         )
     return "\n\n".join(examples)
 

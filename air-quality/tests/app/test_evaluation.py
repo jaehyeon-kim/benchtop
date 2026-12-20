@@ -194,6 +194,11 @@ def test_a_day_named_after_than_is_not_the_subject(tables):
     assert compare(
         "The air is lower on Sunday than on Monday, 10.3 against 11.6."
     ).value
+    # The date after the weekday names the same day, so it is not the subject of `lower` either.
+    assert compare(
+        "Sunday 2026-11-29 will have cleaner air than Monday 2026-11-30 because its level (10.3)"
+        " is lower than Monday's (11.6)."
+    ).value
 
 
 def test_a_comparison_with_the_values_and_no_conclusion_fails(tables):

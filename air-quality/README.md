@@ -346,8 +346,8 @@ python -m airq.app.assistant 'Which model has been more accurate over the last 3
 prompt version 1 registered, production points at it
 Tomorrow, Thursday 2026-12-17, the forecast PM2.5 is 13.0 micrograms per cubic metre.
 Yesterday, PM2.5 was 17.7 micrograms per cubic metre.
-Saturday will have slightly worse air than Sunday, with a PM2.5 level of 14.6 micrograms per cubic metre compared to Sunday's 14.0 micrograms per cubic metre.
-The champion model (version 2) has been more accurate over the last 30 days, with a mean absolute error of 1.49 micrograms per cubic metre, compared to the challenger model (version 1) with an error of 2.88 micrograms per cubic metre.
+Sunday 2026-12-20 has cleaner air than Saturday 2026-12-19, with a PM2.5 level of 14.0 micrograms per cubic metre compared to 14.6.
+The champion model (version 2) has been more accurate over the last 30 days, with a mean absolute error of 1.49 micrograms per cubic metre, compared to the challenger model (version 1) at 2.88 micrograms per cubic metre.
 ```
 
 Each answer is followed by a `trace` line, left out here. All four answers are right, but four answers say little about a prompt. The rest of this section measures the answers over many questions and improves them.
@@ -379,8 +379,8 @@ python -m airq.app.evaluation run --prompt 1
 
 ```text
 dataset airq-assistant-questions: 56 records
-run c06a163f4a174e44b5393659e63ed59e
-{'tool_called': 0.911, 'value_correct': 0.893, 'names_day_and_value': 1.0, 'questions': 56, 'latency_seconds': 2.67, 'tokens': 1743}
+run b99b20221ecf412ba0d26a7492cc790b
+{'value_correct': 0.893, 'tool_called': 1.0, 'names_day_and_value': 1.0, 'questions': 56, 'latency_seconds': 3.1, 'tokens': 1765}
 names_day_and_value is not corrected: the judge has no check on test yet, see judge-check
 ```
 
@@ -390,7 +390,7 @@ Three scorers mark each answer:
 - `tool_called`: the right function ran.
 - `names_day_and_value`: a judge, a second language model, checks that each value comes with its day. A judge can misread an answer, so [Check the judge](#check-the-judge) measures how often it does before its score is used.
 
-Version 1 gets 50 of 56 values right and calls the right function for 51. The latency, in seconds per answer, depends on your machine. The `run` line names the evaluation's run in MLflow, and its id differs on every run. The last line says that the judge's pass rate is not corrected for how often the judge errs, because the judge has not been checked yet; [Check the judge](#check-the-judge) does that.
+Version 1 gets 50 of 56 values right and calls the right function for all 56. The latency, in seconds per answer, depends on your machine. The `run` line names the evaluation's run in MLflow, and its id differs on every run. The last line says that the judge's pass rate is not corrected for how often the judge errs, because the judge has not been checked yet; [Check the judge](#check-the-judge) does that.
 
 ### Gate prompt version 2
 
@@ -404,12 +404,12 @@ python -m airq.app.evaluation gate --candidate 2 --baseline 1
 
 ```text
 prompt version 2 holds the rules
-run ec04b9ddc32f479a8b9affcdda75acbd
-{'tool_called': 1.0, 'value_correct': 1.0, 'names_day_and_value': 1.0, 'questions': 56, 'latency_seconds': 3.39, 'tokens': 2085}
+run 1d37ae6c16ca4e73b556e2c8ecb1971d
+{'tool_called': 1.0, 'value_correct': 1.0, 'names_day_and_value': 1.0, 'questions': 56, 'latency_seconds': 3.79, 'tokens': 2112}
 names_day_and_value is not corrected: the judge has no check on test yet, see judge-check
              scorer  baseline_mean  candidate_mean  changed  p_value
 names_day_and_value          1.000             1.0        0    1.000
-        tool_called          0.911             1.0        5    0.062
+        tool_called          1.000             1.0        0    1.000
       value_correct          0.893             1.0        6    0.031
 gate passed: production now points at prompt version 2
 ```
@@ -417,11 +417,11 @@ gate passed: production now points at prompt version 2
 `value_correct` rose from 0.893 to 1.0. Six answers changed, all from wrong to right. McNemar's test, which looks only at the answers that changed, gives p = 0.031, below the 0.05 the gate needs. [Concepts](docs/concepts.md#evaluation) explains the test and why the gate looks at `value_correct` alone. Ask the third and fourth questions again:
 
 ```text
-Saturday will have cleaner air than Sunday, as its PM2.5 level of 14.6 micrograms per cubic metre is 0.6 higher than Sunday's 14.0 micrograms per cubic metre.
-The champion (model version 2) has been more accurate over the last 30 days, with a mean absolute error of 1.49, compared to the challenger (model version 1) at 2.88.
+Sunday 2026-12-20 has cleaner air with a PM2.5 level of 14.0 micrograms per cubic metre, compared to Saturday 2026-12-19's 14.6 micrograms per cubic metre.
+The champion (model version 2) has been more accurate over the last 30 days, with a mean absolute error of 1.49, compared to the challenger (model version 1)'s error of 2.88.
 ```
 
-The fourth answer is still right. The third now contradicts itself, since 14.6 is the higher value, although version 2 got every comparison in the evaluation right. A small model still makes mistakes that 56 questions do not catch, and [Turn a thumbs down into a test](#turn-a-thumbs-down-into-a-test) shows how such an answer becomes a new question in the set.
+Both answers are still right. A small model can read "higher" as better and name the dirtier day as the cleaner one, so `compare_forecast` says which day has the cleaner air instead of leaving it to the model. A small model still makes mistakes that 56 questions do not catch, and [Turn a thumbs down into a test](#turn-a-thumbs-down-into-a-test) shows how such an answer becomes a new question in the set.
 
 Reload the app's page. The Assistant tab now uses version 2, with a thumbs up and a thumbs down on each answer:
 
@@ -436,7 +436,7 @@ python -m airq.app.evaluation judge-check --split test
 ```
 
 ```text
-judge check on test: TPR 1.0 on 21 passes, TNR 1.0 on 21 fails, 3.0 seconds a verdict, memory 5.0 GB, run 81a9e8e6a3274a2c82f1240522ab62e3
+judge check on test: TPR 1.0 on 21 passes, TNR 1.0 on 21 fails, 2.66 seconds a verdict, memory 5.0 GB, run f3a284d8c601473ea490cb4b356dc497
 ```
 
 The true positive rate (TPR) is the share of pass answers the judge passes, and the true negative rate (TNR) is the share of fail answers it fails. A line for each answer the judge got wrong, with its reason, would follow; here there is none. The check is a run in MLflow's experiment `airq-judge`, and the run id differs on every run. Both rates are above 0.80, the minimum before a check may decide anything, so the judge's score can be trusted. The gate still decides on `value_correct` alone, as [Concepts](docs/concepts.md#evaluation) explains. [Judge](docs/judge.md) explains how the labels were built and how the prompt was improved.
@@ -448,7 +448,7 @@ python -m airq.app.evaluation report --prompt 2
 ```
 
 ```text
-{'tool_called': 1.0, 'value_correct': 1.0, 'names_day_and_value': 1.0, 'questions': 56, 'latency_seconds': 3.39, 'tokens': 2085}
+{'tool_called': 1.0, 'value_correct': 1.0, 'names_day_and_value': 1.0, 'questions': 56, 'latency_seconds': 3.79, 'tokens': 2112}
 names_day_and_value corrected for the judge's test rates (TPR 1.0, TNR 1.0): 1.0, 95% interval 1.0 to 1.0, from 1.0 on 56 answers
 ```
 
@@ -511,7 +511,7 @@ python -m airq.stores.model_registry promote
 {'champion': 1, 'challenger': 2}
 ```
 
-`promote` announces `airq_models`, so `airq_inference` forecasts with the new champion and `airq_assistant_eval` follows. The evaluation takes about 3 and a half minutes and appears among the assistant's runs at [http://127.0.0.1:5004/#/experiments/2/runs](http://127.0.0.1:5004/#/experiments/2/runs). `python -m airq.app.evaluation report --prompt 2` prints its scores. Its `value_correct` can be a little under 1.0, for example 0.965 (55 of 57), because a small model does not answer the same way every time. Promote again to make version 2 the champion:
+`promote` announces `airq_models`, so `airq_inference` forecasts with the new champion and `airq_assistant_eval` follows. The evaluation takes about 3 and a half minutes and appears among the assistant's runs at [http://127.0.0.1:5004/#/experiments/2/runs](http://127.0.0.1:5004/#/experiments/2/runs). `python -m airq.app.evaluation report --prompt 2` prints its scores: `value_correct` is 1.0 on all 57 questions, the merged one included, with version 1 as the champion. Promote again to make version 2 the champion:
 
 ```bash
 python -m airq.stores.model_registry promote

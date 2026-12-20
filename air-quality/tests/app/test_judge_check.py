@@ -108,12 +108,13 @@ def kept_run(run_id):
 
 
 def kept_base_run_on_rewritten_test_answers():
-    """The one kept check of the base judge on the rewritten test answers."""
+    """The kept check of the newest prompt version of the base judge on the rewritten test answers."""
     found = []
     for run in RUNS:
         if run["test_answers"] == "rewritten" and run["judge"] == "base":
             found.append(run)
-    (only,) = found
+    newest = max(run["prompt"] for run in found)
+    (only,) = [run for run in found if run["prompt"] == newest]
     return only
 
 
@@ -143,7 +144,7 @@ def check_docs_table(doc):
         "Memory (GB)": "memory_gb",
     }
     rows = table_rows(doc)
-    assert len(rows) == 10
+    assert len(rows) == 12
     for row in rows:
         run = kept_run(row["Run"])
         for header, field in columns.items():

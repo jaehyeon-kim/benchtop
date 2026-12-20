@@ -127,7 +127,7 @@ def get_forecast(ctx: RunContext[date], days: list[str]) -> str:
 
 
 def compare_forecast(ctx: RunContext[date], first_day: str, second_day: str) -> str:
-    """Compares the champion's forecast for two days and says which is higher and by how much.
+    """Compares the champion's forecast for two days: which is higher, by how much, and which has cleaner air.
 
     Args:
         ctx: The run, whose dependency is today's date.
@@ -135,7 +135,7 @@ def compare_forecast(ctx: RunContext[date], first_day: str, second_day: str) -> 
         second_day: The second day as the user wrote it.
 
     Returns:
-        The two values and the higher day, or a sentence saying why it cannot compare.
+        The two values, the higher day and the cleaner day, or a sentence saying why it cannot compare.
     """
     parsed = _parse_days([first_day, second_day], ctx.deps)
     if parsed.unread or len(parsed.read) != 2:
@@ -144,9 +144,18 @@ def compare_forecast(ctx: RunContext[date], first_day: str, second_day: str) -> 
     if first is None or second is None:
         return "No forecast has been made for one of the days."
     higher, lower = (first, second) if first.value >= second.value else (second, first)
+    if higher.value == lower.value:
+        cleaner = "Both days have the same forecast, so neither has cleaner air."
+    else:
+        # The small model read "higher" as better and named the dirtier day as cleaner, so the tool says
+        # it. The model copies this last sentence alone, so it carries both values.
+        cleaner = (
+            f"Lower PM2.5 is cleaner air, so {_label(lower.day)} at {lower.value:.1f} has cleaner air "
+            f"than {_label(higher.day)} at {higher.value:.1f}."
+        )
     return (
         f"{_label(first.day)}: {first.value:.1f}. {_label(second.day)}: {second.value:.1f}. "
-        f"{_label(higher.day)} is higher by {higher.value - lower.value:.1f}."
+        f"{_label(higher.day)} is higher by {higher.value - lower.value:.1f}. {cleaner}"
     )
 
 

@@ -10,3 +10,5 @@
 {"run": "781402b4b24e488b9338b0327dbbee36", "date": "2026-12-14", "split": "test", "test_answers": "first", "model": "qwen3.5:9b-q4_K_M", "prompt": 6, "judge": "aligned", "tpr": 1.0, "tnr": 0.952, "seconds": 3.0, "memory_gb": 5.0}
 {"run": "81a9e8e6a3274a2c82f1240522ab62e3", "date": "2026-12-14", "split": "test", "test_answers": "rewritten", "model": "qwen3.5:9b-q4_K_M", "prompt": 6, "judge": "base", "tpr": 1.0, "tnr": 1.0, "seconds": 3.0, "memory_gb": 5.0}
 {"run": "0e1b886c9f6b40b087d14bc8698b01bb", "date": "2026-12-19", "split": "test", "test_answers": "rewritten", "model": "qwen3.5:9b-q4_K_M", "prompt": 6, "judge": "aligned", "tpr": 1.0, "tnr": 0.952, "seconds": 2.85, "memory_gb": 5.0}
+{"run": "9eda49fd75ee4e59b31a81c6e4d1ff3f", "date": "2026-12-21", "split": "dev", "test_answers": null, "model": "qwen3.5:9b-q4_K_M", "prompt": 7, "judge": "base", "tpr": 1.0, "tnr": 1.0, "seconds": 2.78, "memory_gb": 5.0}
+{"run": "f3a284d8c601473ea490cb4b356dc497", "date": "2026-12-21", "split": "test", "test_answers": "rewritten", "model": "qwen3.5:9b-q4_K_M", "prompt": 7, "judge": "base", "tpr": 1.0, "tnr": 1.0, "seconds": 2.66, "memory_gb": 5.0}

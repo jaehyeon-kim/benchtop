@@ -88,6 +88,11 @@ def test_get_forecast_says_when_there_is_none(forecasts):
 def test_compare_names_the_higher_day_and_the_gap(forecasts):
     answer = assistant.compare_forecast(context(), "tomorrow", "in 3 days")
     assert "Tuesday 2026-12-01 is higher by 3.8" in answer
+    # The lower day is named as the cleaner one, which the small model got backwards on its own.
+    assert (
+        "so Sunday 2026-11-29 at 10.3 has cleaner air than Tuesday 2026-12-01 at 14.1."
+        in answer
+    )
 
 
 def test_get_observed_reads_only_days_that_have_ended(forecasts):

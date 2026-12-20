@@ -108,8 +108,9 @@ def judge(model: str = config.JUDGE_MODEL):
     """
     local = ollama.is_ollama(model)
     # A bounded verdict: one judge call that never stops would hold the whole evaluation. A
-    # rationale that lists the values needs more than 300 tokens on a long answer.
-    params: dict = {"temperature": 0, "max_tokens": 800}
+    # rationale that lists the values needs more than 300 tokens on a long answer, and one that
+    # argued whether a weekday alone names a day ran past 800 before it reached its verdict.
+    params: dict = {"temperature": 0, "max_tokens": 2000}
     if local:
         params["reasoning_effort"] = "none"
     return make_judge(

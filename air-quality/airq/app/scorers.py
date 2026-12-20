@@ -54,8 +54,12 @@ def _mentions(text: str, cleaner: date, other: date) -> list[_Mention]:
 
 
 def _follows_than(text: str, position: int) -> bool:
-    """Returns whether the word at `position` comes right after `than` or `than on`."""
-    return bool(re.search(r"\bthan\s+(?:on\s+)?$", text[:position]))
+    """Returns whether the word at `position` comes right after `than` or `than on`.
+
+    A date written after its weekday, as in `than tuesday 2026-12-15`, is the same day, so it
+    counts as coming after `than` too.
+    """
+    return bool(re.search(r"\bthan\s+(?:on\s+)?(?:[a-z]+day,?\s+)?$", text[:position]))
 
 
 def _subject(

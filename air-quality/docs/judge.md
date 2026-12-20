@@ -48,12 +48,13 @@ The prompt was improved on dev only, one change at a time, after reading every d
 | 4 | The reason lists each value with its day | The same two misses | 0.905 | 0.952 | 8720960b |
 | 5 | The reason is written before the verdict (`generate_rationale_first=True` in `make_judge`), and a day named only in the question does not count | In version 4 the reasons said every value had its day while the verdicts said false, because the verdict came first; and one fail passed on the question's "tomorrow" | 0.952 | 1.0 | 57612354 |
 | 6 | A reply limit of 800 tokens instead of 300 | In version 5 one reply ran past 300 tokens, so it could not be read and had no verdict | 1.0 | 1.0 | 3880f35f |
+| 7 | A reply limit of 2000 tokens instead of 800 | In an evaluation of the assistant, one reply argued whether "Tuesday's 13.6" needed a date and ran past 800 tokens, so it had no verdict. A sentence in the rule saying that a weekday alone names the day was tried instead, and it lowered the TNR to 0.952, because the judge then took the day from the question | 1.0 | 1.0 | 9eda49fd |
 
 No label was changed: no disagreement showed an answer whose label broke the rule it was built by.
 
 ## Test rates
 
-Version 6 ran once on the first test answers, and gave TPR 1.0 and TNR 1.0. A review then found that 12 of those 42 answers were near copies of train or dev answers, two of them the same sentence with another day and value, so the rates measured the prompt on sentence forms it was tuned on. The 16 answers of the 8 test groups with a near copy were rewritten in new sentence forms, each group keeping its pass answer, its fail answer and its split, and version 6 ran once on the rewritten test answers. The aligned judge (see Alignment) ran once on each. Each row is one run, kept in `tests/judge_runs.jsonl`:
+Version 6 ran once on the first test answers, and gave TPR 1.0 and TNR 1.0. A review then found that 12 of those 42 answers were near copies of train or dev answers, two of them the same sentence with another day and value, so the rates measured the prompt on sentence forms it was tuned on. The 16 answers of the 8 test groups with a near copy were rewritten in new sentence forms, each group keeping its pass answer, its fail answer and its split, and version 6 ran once on the rewritten test answers. Version 7, which only raises the reply limit, ran once on them too. The aligned judge (see Alignment) ran once on each. Each row is one run, kept in `tests/judge_runs.jsonl`:
 
 | Test answers | Judge | TPR | TNR | Seconds a verdict | Memory (GB) | Run |
 |---|---|---|---|---|---|---|
@@ -61,8 +62,9 @@ Version 6 ran once on the first test answers, and gave TPR 1.0 and TNR 1.0. A re
 | first | version 6, aligned | 1.0 | 0.952 | 3.0 | 5.0 | 781402b4 |
 | rewritten | version 6 | 1.0 | 1.0 | 3.0 | 5.0 | 81a9e8e6 |
 | rewritten | version 6, aligned | 1.0 | 0.952 | 2.85 | 5.0 | 0e1b886c |
+| rewritten | version 7 | 1.0 | 1.0 | 2.66 | 5.0 | f3a284d8 |
 
-The judge's test rates are those of the rewritten answers, TPR 1.0 and TNR 1.0. Both are above the 0.80 a check needs before it may decide anything. The test answers come from the same construction as train and dev, so the rates measure agreement with these labels. When the assistant's answers take a shape the labels lack, add labelled answers of that shape and check again.
+The judge's test rates are those of version 7 on the rewritten answers, TPR 1.0 and TNR 1.0. Both are above the 0.80 a check needs before it may decide anything. The test answers come from the same construction as train and dev, so the rates measure agreement with these labels. When the assistant's answers take a shape the labels lack, add labelled answers of that shape and check again.
 
 ## Corrected pass rate
 

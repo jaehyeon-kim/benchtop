@@ -18,7 +18,7 @@ def test_only_a_local_judge_goes_to_ollama_with_thinking_off(monkeypatch, model,
     assert made["model"] == f"{provider}:/{name}"
     assert (made["base_url"] is not None) == local
     assert ("reasoning_effort" in made["inference_params"]) == local
-    assert made["inference_params"]["max_tokens"] == 800
+    assert made["inference_params"]["max_tokens"] == 2000
 
 
 def test_mlflow_name_accepts_both_forms():
